@@ -16,8 +16,8 @@
 //! private as the messages.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::sync::OnceLock;
+use std::{fmt, io};
 
 use ikigai_core::ContentId;
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,11 @@ pub enum Refusal {
         /// Size of the token in bytes.
         bytes: usize,
     },
+    /// The change would take the serialized model past [`MAX_MODEL_BYTES`].
+    ModelTooLarge {
+        /// Size the model would have in bytes.
+        bytes: usize,
+    },
     /// The message would take the model past [`MAX_DISTINCT_TOKENS`].
     TooManyTokens {
         /// Distinct tokens the model holds now.
@@ -226,6 +231,11 @@ impl fmt::Display for Refusal {
                 "the message has a token of {bytes} bytes, past the bound of {MAX_TOKEN_BYTES} \
                  (refused, not truncated)"
             ),
+            Refusal::ModelTooLarge { bytes } => write!(
+                f,
+                "the model would be {bytes} bytes, past the bound of {MAX_MODEL_BYTES} bytes. \
+                 Untrain old messages or start another model."
+            ),
             Refusal::TooManyTokens { held, new } => write!(
                 f,
                 "the model holds {held} distinct tokens and this message adds {new}, past the \
@@ -241,6 +251,7 @@ impl fmt::Display for Refusal {
 struct Trained {
     label: Label,
     tokens: Vec<String>,
+    encoded_len: usize,
 }
 
 /// A model's counts for one token: spam messages, ham messages.
@@ -256,6 +267,8 @@ pub struct Model {
     nspam: u64,
     nham: u64,
     digest: OnceLock<ContentId>,
+    // Size of the compact JSON with the real model name, not the digest encoding.
+    encoded_len: usize,
 }
 
 impl PartialEq for Model {
@@ -295,43 +308,74 @@ pub struct Score {
 /// The persisted shape.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
-    format: String,
+struct File<S, M> {
+    format: S,
     version: u32,
-    model: String,
-    tokenizer: String,
+    model: S,
+    tokenizer: S,
     #[serde(default, skip_serializing_if = "Labels::is_default")]
     labels: Labels,
-    messages: Vec<FileMessage>,
+    messages: M,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileMessage {
+struct FileMessage<T> {
     digest: String,
     label: Label,
-    tokens: Vec<String>,
+    tokens: T,
+}
+
+fn serialized_len(value: &impl Serialize) -> usize {
+    #[derive(Default)]
+    struct CountBytes(usize);
+
+    impl io::Write for CountBytes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = CountBytes::default();
+    serde_json::to_writer(&mut count, value).expect("a model always serializes");
+    count.0
 }
 
 impl Model {
     /// An empty model.
     pub fn new(name: impl Into<String>) -> Self {
-        Model {
-            name: name.into(),
-            labels: Labels::default(),
+        Self::with_labels(name, Labels::default())
+    }
+
+    /// An empty model with declared high-score and low-score labels.
+    pub fn with_labels(name: impl Into<String>, labels: Labels) -> Self {
+        let name = name.into();
+        let encoded_len = serialized_len(&Self::file(&name, &labels, [(); 0]));
+        Self {
+            name,
+            labels,
             messages: BTreeMap::new(),
             counts: HashMap::new(),
             nspam: 0,
             nham: 0,
             digest: OnceLock::new(),
+            encoded_len,
         }
     }
 
-    /// An empty model with declared high-score and low-score labels.
-    pub fn with_labels(name: impl Into<String>, labels: Labels) -> Self {
-        Self {
-            labels,
-            ..Self::new(name)
+    fn file<'a, M>(name: &'a str, labels: &Labels, messages: M) -> File<&'a str, M> {
+        File {
+            format: FORMAT,
+            version: FORMAT_VERSION,
+            model: name,
+            tokenizer: TOKENIZER_VERSION,
+            labels: labels.clone(),
+            messages,
         }
     }
 
@@ -382,7 +426,8 @@ impl Model {
     /// Teach the model a message. Idempotent per digest: the same message with the same label is
     /// [`Change::Unchanged`]; with the other label it MOVES ([`Change::Moved`]), which is how a
     /// correction works. Tokens supplied for an existing digest are ignored; a new message is
-    /// refused if its token count or any token size exceeds the loader's bounds.
+    /// refused if its token count or any token size exceeds the loader's bounds. An addition
+    /// or move that would make the serialized model too large is refused before any change.
     pub fn train(
         &mut self,
         digest: ContentId,
@@ -393,19 +438,19 @@ impl Model {
             if previous == label {
                 return Ok(Change::Unchanged);
             }
-            // A move: the same message under the other label. Its tokens are the ones it was
-            // trained with, so the move adds no token and needs no bound.
+            // The stored tokens stay the same, but the JSON labels have different lengths.
+            let old_label_bytes = serialized_len(&previous);
+            let new_label_bytes = serialized_len(&label);
+            let bytes = self.encoded_len - old_label_bytes + new_label_bytes;
+            Self::check_file_size(bytes)?;
             self.digest.take();
-            let trained = self.messages.remove(&digest).expect("present");
+            let mut trained = self.messages.remove(&digest).expect("present");
             self.add_counts(&trained.tokens, previous, -1);
             self.add_counts(&trained.tokens, label, 1);
-            self.messages.insert(
-                digest,
-                Trained {
-                    label,
-                    tokens: trained.tokens,
-                },
-            );
+            trained.label = label;
+            trained.encoded_len = trained.encoded_len - old_label_bytes + new_label_bytes;
+            self.messages.insert(digest, trained);
+            self.encoded_len = bytes;
             return Ok(Change::Moved { from: previous });
         }
         if tokens.len() > crate::tokenize::MAX_TOKENS {
@@ -429,10 +474,13 @@ impl Model {
                 new,
             });
         }
-        self.digest.take();
-        let tokens: Vec<String> = tokens.iter().cloned().collect();
-        self.add_counts(&tokens, label, 1);
-        self.messages.insert(digest, Trained { label, tokens });
+        let encoded_len = serialized_len(&FileMessage {
+            digest: digest.to_string(),
+            label,
+            tokens,
+        });
+        Self::check_file_size(self.size_with_added_message(encoded_len))?;
+        self.insert(digest, label, tokens.iter().cloned().collect(), encoded_len);
         Ok(Change::Added)
     }
 
@@ -440,6 +488,7 @@ impl Model {
     /// The label it had, or `None` when it was not trained.
     pub fn untrain(&mut self, digest: &ContentId) -> Option<Label> {
         let trained = self.messages.remove(digest)?;
+        self.encoded_len -= trained.encoded_len + usize::from(!self.messages.is_empty());
         self.digest.take();
         self.add_counts(&trained.tokens, trained.label, -1);
         Some(trained.label)
@@ -463,9 +512,38 @@ impl Model {
 
     /// Re-teach a message removed by [`untrain`](Self::untrain) (used when persisting it failed).
     pub(crate) fn restore(&mut self, digest: ContentId, label: Label, tokens: Vec<String>) {
+        let encoded_len = serialized_len(&FileMessage {
+            digest: digest.to_string(),
+            label,
+            tokens: &tokens,
+        });
+        self.insert(digest, label, tokens, encoded_len);
+    }
+
+    fn check_file_size(bytes: usize) -> Result<(), Refusal> {
+        if bytes > MAX_MODEL_BYTES {
+            return Err(Refusal::ModelTooLarge { bytes });
+        }
+        Ok(())
+    }
+
+    fn size_with_added_message(&self, message_bytes: usize) -> usize {
+        // The empty file already counts both array brackets. Each later entry adds a comma.
+        self.encoded_len + message_bytes + usize::from(!self.messages.is_empty())
+    }
+
+    fn insert(&mut self, digest: ContentId, label: Label, tokens: Vec<String>, encoded_len: usize) {
+        self.encoded_len = self.size_with_added_message(encoded_len);
         self.digest.take();
         self.add_counts(&tokens, label, 1);
-        self.messages.insert(digest, Trained { label, tokens });
+        self.messages.insert(
+            digest,
+            Trained {
+                label,
+                tokens,
+                encoded_len,
+            },
+        );
     }
 
     /// The token set a trained message was taught with.
@@ -535,26 +613,22 @@ impl Model {
 
     /// The model file's bytes: deterministic (messages sorted by digest, tokens sorted).
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.file_bytes(&self.name)
+        let bytes = self.file_bytes(&self.name);
+        debug_assert_eq!(bytes.len(), self.encoded_len);
+        bytes
     }
 
     fn file_bytes(&self, name: &str) -> Vec<u8> {
-        let file = File {
-            format: FORMAT.to_string(),
-            version: FORMAT_VERSION,
-            model: name.to_owned(),
-            tokenizer: TOKENIZER_VERSION.to_string(),
-            labels: self.labels.clone(),
-            messages: self
-                .messages
-                .iter()
-                .map(|(digest, t)| FileMessage {
-                    digest: digest.to_string(),
-                    label: t.label,
-                    tokens: t.tokens.clone(),
-                })
-                .collect(),
-        };
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .map(|(digest, t)| FileMessage {
+                digest: digest.to_string(),
+                label: t.label,
+                tokens: t.tokens.as_slice(),
+            })
+            .collect();
+        let file = Self::file(name, &self.labels, messages);
         serde_json::to_vec(&file).expect("a model always serializes")
     }
 
@@ -568,7 +642,8 @@ impl Model {
                 bytes.len()
             ));
         }
-        let file: File = serde_json::from_slice(bytes).map_err(|e| format!("not a model: {e}"))?;
+        let file: File<String, Vec<FileMessage<Vec<String>>>> =
+            serde_json::from_slice(bytes).map_err(|e| format!("not a model: {e}"))?;
         if file.format != FORMAT || file.version != FORMAT_VERSION {
             return Err(format!(
                 "format `{}` version {}, not `{FORMAT}` version {FORMAT_VERSION}",
@@ -616,14 +691,7 @@ impl Model {
                     t.len()
                 ));
             }
-            model.add_counts(&m.tokens, m.label, 1);
-            model.messages.insert(
-                digest,
-                Trained {
-                    label: m.label,
-                    tokens: m.tokens,
-                },
-            );
+            model.restore(digest, m.label, m.tokens);
         }
         if model.counts.len() > MAX_DISTINCT_TOKENS {
             return Err(format!(
@@ -804,17 +872,10 @@ mod tests {
     #[test]
     fn the_message_bound_refuses_new_messages_only() {
         let mut m = Model::new("m");
+        let tokens = BTreeSet::new();
         for i in 0..MAX_MESSAGES {
-            m.messages.insert(
-                d(&i.to_string()),
-                Trained {
-                    label: Label::Ham,
-                    tokens: Vec::new(),
-                },
-            );
+            m.train(d(&i.to_string()), Label::Ham, &tokens).unwrap();
         }
-        // The counts those messages would have built (they hold no tokens).
-        m.nham = MAX_MESSAGES as u64;
         assert_eq!(
             m.train(d("new"), Label::Spam, &t("hello")),
             Err(Refusal::TooManyMessages)
