@@ -2,9 +2,11 @@
 //!
 //! A model file holds the token set of every message it was taught (that is what makes
 //! untraining by digest exact), so it is as sensitive as a bag of words of those messages. A
-//! [`SealedStore`] keeps it as [age](https://age-encryption.org/v1) ciphertext (X25519), sealed
-//! to the host's own recipient and opened with the host's own identity, as `ikigai-layers` seals
-//! its state: the files, a backup of them or a disk image are unreadable without the key.
+//! [`SealedStore`] keeps it as [age](https://age-encryption.org/v1) ciphertext sealed to the
+//! post-quantum hybrid recipient `mlkem768x25519` (ML-KEM-768 and X25519): sealed to the host's
+//! own recipient and opened with the host's own identity, as `ikigai-layers` seals its state.
+//! The files, a backup of them or a disk image are unreadable without the key, now and to an
+//! adversary who records them today and has a quantum computer later.
 //!
 //! - Each model (`<model>.json`) is ONE age file, binary, with its own random file key wrapped
 //!   to the recipient. The name keeps its suffix: what is in a file says what it is (a sealed
@@ -13,15 +15,27 @@
 //! - What a model scores, its counts and its trained-state digest (`modelDigest`) are those of
 //!   the bytes inside, so sealing changes none of them.
 //!
-//! The KEY is an age identity file, as `age-keygen -o` writes it, handed over by the HOST as a
-//! PATH ([`StateKey::load`]) or as its text ([`StateKey::parse`]), so a deployment can hand it
-//! over from a credential store. It may hold several identities: models are sealed to the
-//! FIRST (the current one) and opened with any. That is rotation: put a new identity first, keep
-//! the old one after it, open once with [`Migration::Reseal`], then drop the old line.
+//! The KEY is an age identity file, as `age-keygen -pq -o` (age 1.3 or later) writes it, handed
+//! over by the HOST as a PATH ([`StateKey::load`]) or as its text ([`StateKey::parse`]), so a
+//! deployment can hand it over from a credential store. It may hold several identities, of
+//! either kind: models are sealed to the FIRST post-quantum one (the current one) and opened
+//! with any. A key that holds no post-quantum identity is refused, with the command that adds
+//! one. That is rotation: put a new identity first, keep the old one after it, open once with
+//! [`Migration::Reseal`], then drop the old line.
 //!
-//! A model that is plaintext (written before its state was sealed) is refused by name until the
-//! host opens once with [`Migration::Reseal`], which seals it in place. A model sealed to a key
-//! the identity file does not hold is refused, never started empty.
+//! **Upgrading from a release that sealed X25519** (0.5 and 0.6): append a post-quantum
+//! identity to the key file (`age-keygen -pq >> <key file>`) and keep the X25519 line. Every
+//! model those releases sealed still opens with the X25519 identity, and is sealed again to the
+//! post-quantum one at its next write, or all at once by opening with [`Migration::Reseal`].
+//! Before a model sealed X25519 is first rewritten, its file is kept beside it as
+//! `<model>.json.x25519.bak` ([`BACKUP_SUFFIX`]), and one line on
+//! stderr says what was done. Moving the backups back over the models restores them for the
+//! older release.
+//!
+//! A model that is plaintext (written before its state was sealed, up to 0.4) is refused by
+//! name until the host opens once with [`Migration::Reseal`], which seals it in place (no
+//! backup is kept of it: a plaintext copy is what sealing removes). A model sealed to a key the
+//! identity file does not hold is refused, never started empty.
 //!
 //! What this does NOT protect against: the running host, which holds the counts in memory to
 //! score, and anyone who holds the identity file.
@@ -32,23 +46,26 @@
 //! use ikigai_bayes::store::{MemoryStore, Store};
 //! use ikigai_encrypt::age::{ExposeSecret, Identity};
 //!
-//! let key = StateKey::parse(Identity::generate().to_string().expose_secret()).unwrap();
+//! // A new state key is post-quantum hybrid: `AGE-SECRET-KEY-PQ-1…`.
+//! let key = StateKey::parse(Identity::generate_pq().to_string().expose_secret()).unwrap();
+//! assert!(key.recipient().starts_with("age1pq1"));
 //! let disk = Arc::new(MemoryStore::new());
 //! let store = SealedStore::new(disk.clone(), &key);
 //! store.save("contact", b"{\"tokens\":[\"pills\"]}").unwrap();
 //! let at_rest = disk.load("contact").unwrap().unwrap();
-//! assert!(at_rest.starts_with(b"age-encryption.org/v1\n"));
+//! assert!(at_rest.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
 //! assert_eq!(store.load("contact").unwrap().unwrap(), b"{\"tokens\":[\"pills\"]}");
 //! assert_eq!(Migration::default(), Migration::None);
 //! ```
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ikigai_encrypt::age::{self, Identity, Recipient};
 
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, BACKUP_SUFFIX};
 
 /// The first line of every age file (age v1, binary).
 pub const MAGIC: &[u8] = b"age-encryption.org/v1";
@@ -63,9 +80,10 @@ pub enum Migration {
     None,
     /// Before anything is read, seal every plaintext model in place (the one-time migration
     /// from a host that wrote plaintext), and seal again, to the current identity, every model
-    /// sealed only to an older one (rotation): every model the store has registered and every
-    /// model offered. Each is one atomic write, so a model is whole in its old form or its new
-    /// one, and an interrupted run is resumed by running it again.
+    /// sealed only to an older one (from a release that sealed X25519, or a rotation): every
+    /// model the store has registered and every model offered. A model sealed X25519 is kept
+    /// as a backup first. Each is one atomic write, so a model is whole in its old form or its
+    /// new one, and an interrupted run is resumed by running it again.
     Reseal,
 }
 
@@ -79,6 +97,8 @@ pub struct StateKey(Arc<KeyInner>);
 struct KeyInner {
     from: Option<PathBuf>,
     identities: Vec<Identity>,
+    /// Where the current identity is in `identities`: the first post-quantum one.
+    current: usize,
     recipient: Recipient,
 }
 
@@ -122,33 +142,46 @@ impl StateKey {
         std::io::Read::read_to_string(&mut file, &mut text)
             .map_err(|e| refuse(format!("cannot be read ({e})")))?;
         let identities = identities(&text).map_err(refuse)?;
-        Ok(StateKey::of(Some(path.to_path_buf()), identities))
+        StateKey::of(Some(path.to_path_buf()), identities).map_err(refuse)
     }
 
-    /// The text of an age identity file: one `AGE-SECRET-KEY-1…` per line, blank lines and `#`
-    /// comments skipped, the first the current identity. Refused, never echoing a line of it:
-    /// text that holds no identity, and a line that is not an X25519 age identity (named by
-    /// its number).
+    /// The text of an age identity file: one identity per line, post-quantum
+    /// (`AGE-SECRET-KEY-PQ-1…`) or X25519 (`AGE-SECRET-KEY-1…`), blank lines and `#` comments
+    /// skipped, the first post-quantum one the current identity. Refused, never echoing a line
+    /// of it: text that holds no identity, a line that is not an age identity (named by its
+    /// number), and text that holds no post-quantum identity, with the command that adds one.
     pub fn parse(text: &str) -> Result<StateKey, StoreError> {
-        let identities = identities(text).map_err(|why| {
+        let refuse = |why: String| {
             StoreError(format!(
                 "the state identity: {why}; the models are sealed to it"
             ))
-        })?;
-        Ok(StateKey::of(None, identities))
+        };
+        let identities = identities(text).map_err(refuse)?;
+        StateKey::of(None, identities).map_err(refuse)
     }
 
-    fn of(from: Option<PathBuf>, identities: Vec<Identity>) -> StateKey {
-        // `parse_identities` refuses an empty list, so there is a first.
-        let recipient = identities[0].to_public();
-        StateKey(Arc::new(KeyInner {
+    fn of(from: Option<PathBuf>, identities: Vec<Identity>) -> Result<StateKey, String> {
+        let Some(current) = identities.iter().position(Identity::is_post_quantum) else {
+            let file = from
+                .as_deref()
+                .map_or_else(|| "<key file>".to_string(), shell_word);
+            return Err(format!(
+                "holds only X25519 identities (AGE-SECRET-KEY-1…), and models are now sealed \
+                 post-quantum: add a post-quantum identity with `age-keygen -pq >> {file}` (age \
+                 1.3 or later), keep the X25519 line so the models sealed to it still open, and \
+                 open once with the migration option (`Migration::Reseal`) to seal them again"
+            ));
+        };
+        let recipient = identities[current].to_public();
+        Ok(StateKey(Arc::new(KeyInner {
             from,
             identities,
+            current,
             recipient,
-        }))
+        })))
     }
 
-    /// The current recipient (`age1…`): what every model is sealed to now.
+    /// The current recipient (`age1pq1…`): what every model is sealed to now.
     pub fn recipient(&self) -> String {
         self.0.recipient.to_string()
     }
@@ -157,10 +190,10 @@ impl StateKey {
 fn identities(text: &str) -> Result<Vec<Identity>, String> {
     age::parse_identities(text).map_err(|e| match e {
         age::Error::BadKey { line, detail } => {
-            format!("line {line} is not an X25519 age identity ({detail})")
+            format!("line {line} is not an age identity ({detail})")
         }
         age::Error::NoKeys => {
-            "holds no age identity (expected a line AGE-SECRET-KEY-1…)".to_string()
+            "holds no age identity (expected a line AGE-SECRET-KEY-PQ-1…)".to_string()
         }
         other => other.to_string(),
     })
@@ -172,6 +205,9 @@ fn identities(text: &str) -> Result<Vec<Identity>, String> {
 pub struct SealedStore {
     inner: Arc<dyn Store>,
     key: StateKey,
+    /// The models read from X25519 files and not written since: each is backed up before its
+    /// next write seals it post-quantum.
+    sealed_x25519: Mutex<BTreeSet<String>>,
 }
 
 impl fmt::Debug for SealedStore {
@@ -188,13 +224,16 @@ impl SealedStore {
         SealedStore {
             inner,
             key: key.clone(),
+            sealed_x25519: Mutex::new(BTreeSet::new()),
         }
     }
 
     /// Seal in place, to the current identity, every model that is plaintext or sealed only to
     /// an older identity: every model the store has registered, and `also` (the models a host
     /// offers, in case one is present but unregistered). Answers the models it sealed, in order.
-    /// A model sealed to no identity in the key, or one that does not open whole, is refused by
+    /// A model sealed X25519 is kept as a backup ([`Store::keep_backup`]) before it is
+    /// rewritten. When it sealed any, writes one line to stderr saying which and from what. A
+    /// model sealed to no identity in the key, or one that does not open whole, is refused by
     /// name, and nothing after it is sealed; running it again resumes.
     pub fn reseal<'a>(
         &self,
@@ -204,23 +243,56 @@ impl SealedStore {
         models.extend(also.into_iter().map(String::from));
         models.sort();
         models.dedup();
-        let mut sealed = Vec::new();
-        for model in models {
-            let Some(bytes) = self.inner.load(&model)? else {
-                continue;
-            };
-            if self.is_current(&bytes) {
-                continue;
-            }
-            let plain = if is_plaintext(&bytes) {
-                bytes
-            } else {
-                self.open(&model, &bytes)?
-            };
-            self.inner.save(&model, &self.seal(&model, &plain)?)?;
-            sealed.push(model);
+        let mut done = Vec::new();
+        let outcome = models
+            .into_iter()
+            .try_for_each(|model| self.reseal_one(model, &mut done));
+        if !done.is_empty() {
+            let what: Vec<String> = done
+                .iter()
+                .map(|(model, from)| format!("{model} (was {from})"))
+                .collect();
+            eprintln!(
+                "ikigai-bayes: sealed post-quantum (mlkem768x25519) in place: {}",
+                what.join(", ")
+            );
         }
-        Ok(sealed)
+        outcome.map(|()| done.into_iter().map(|(model, _)| model).collect())
+    }
+
+    /// Reseal one model if it needs it, noting it and what it was in `done`.
+    fn reseal_one(
+        &self,
+        model: String,
+        done: &mut Vec<(String, String)>,
+    ) -> Result<(), StoreError> {
+        let Some(bytes) = self.inner.load(&model)? else {
+            return Ok(());
+        };
+        if self.is_current(&bytes) {
+            return Ok(());
+        }
+        let (plain, from) = if is_plaintext(&bytes) {
+            (bytes, "plaintext".to_string())
+        } else {
+            let plain = self.open(&model, &bytes)?;
+            if is_sealed_x25519(&bytes) {
+                self.inner.keep_backup(&model, &bytes)?;
+                (
+                    plain,
+                    format!("X25519, kept as {model}.json{BACKUP_SUFFIX}"),
+                )
+            } else {
+                (plain, "an older identity".to_string())
+            }
+        };
+        self.inner.save(&model, &self.seal(&model, &plain)?)?;
+        self.sealed_x25519
+            .lock()
+            .expect("x25519 set")
+            .remove(&model);
+        done.push((model, from));
+        Ok(())
     }
 
     fn seal(&self, model: &str, plain: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -247,24 +319,57 @@ impl SealedStore {
 
     /// Whether `bytes` are sealed and the CURRENT identity opens them.
     fn is_current(&self, bytes: &[u8]) -> bool {
-        bytes.starts_with(MAGIC) && age::open(bytes, &self.key.0.identities[..1]).is_ok()
+        let current = self.key.0.current;
+        bytes.starts_with(MAGIC)
+            && age::open(bytes, &self.key.0.identities[current..=current]).is_ok()
+    }
+
+    /// Before the first write of a model read from an X25519 file, keep that file as its
+    /// backup and say so on stderr.
+    fn back_up_x25519(&self, model: &str) -> Result<(), StoreError> {
+        let mut pending = self.sealed_x25519.lock().expect("x25519 set");
+        if !pending.contains(model) {
+            return Ok(());
+        }
+        if let Some(bytes) = self.inner.load(model)? {
+            if is_sealed_x25519(&bytes) {
+                self.inner.keep_backup(model, &bytes)?;
+                eprintln!(
+                    "ikigai-bayes: sealed post-quantum (mlkem768x25519) at its first write: \
+                     {model} (was X25519, kept as {model}.json{BACKUP_SUFFIX})"
+                );
+            }
+        }
+        pending.remove(model);
+        Ok(())
     }
 }
 
 impl Store for SealedStore {
     fn load(&self, model: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        match self.inner.load(model)? {
-            Some(bytes) => self.open(model, &bytes).map(Some),
-            None => Ok(None),
+        let Some(bytes) = self.inner.load(model)? else {
+            return Ok(None);
+        };
+        let plain = self.open(model, &bytes)?;
+        if is_sealed_x25519(&bytes) {
+            let mut pending = self.sealed_x25519.lock().expect("x25519 set");
+            pending.insert(model.to_string());
         }
+        Ok(Some(plain))
     }
 
     fn save(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        self.inner.save(model, &self.seal(model, bytes)?)
+        let sealed = self.seal(model, bytes)?;
+        self.back_up_x25519(model)?;
+        self.inner.save(model, &sealed)
     }
 
     fn registered(&self) -> Result<Vec<String>, StoreError> {
         self.inner.registered()
+    }
+
+    fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.inner.keep_backup(model, bytes)
     }
 }
 
@@ -274,6 +379,17 @@ impl Store for SealedStore {
 fn is_plaintext(bytes: &[u8]) -> bool {
     let n = bytes.len().min(MAGIC.len());
     n > 0 && bytes[..n] != MAGIC[..n]
+}
+
+/// Whether an age file's header wraps its file key to an X25519 recipient (`-> X25519 …`), as
+/// every release before this one sealed it.
+fn is_sealed_x25519(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+        && bytes
+            .split(|b| *b == b'\n')
+            .skip(1)
+            .take_while(|line| !line.starts_with(b"---"))
+            .any(|line| line.starts_with(b"-> X25519 "))
 }
 
 /// Refuse the opened identity file at `path` if another account could read it, or replace it
@@ -319,7 +435,6 @@ fn check_key_access(path: &Path, file: &std::fs::File) -> Result<(), String> {
 }
 
 /// `path` as one shell word: as it is when that is safe to paste, else single-quoted.
-#[cfg(unix)]
 fn shell_word(path: &Path) -> String {
     let text = path.display().to_string();
     if text
@@ -349,11 +464,20 @@ mod tests {
     #[test]
     fn sealing_adds_less_than_the_store_allows() {
         let key = StateKey::parse(ikigai_encrypt::age::ExposeSecret::expose_secret(
-            &Identity::generate().to_string(),
+            &Identity::generate_pq().to_string(),
         ))
         .unwrap();
         let plain = vec![b'x'; 1024 * 1024];
         let sealed = age::seal(&plain, std::slice::from_ref(&key.0.recipient)).unwrap();
         assert!(sealed.len() - plain.len() <= plain.len() / 4096 + 4096);
+    }
+
+    #[test]
+    fn the_header_says_which_kind_sealed_a_file() {
+        let pq = Identity::generate_pq().to_public();
+        let x25519 = Identity::generate().to_public();
+        assert!(!is_sealed_x25519(&age::seal(b"m", &[pq]).unwrap()));
+        assert!(is_sealed_x25519(&age::seal(b"m", &[x25519]).unwrap()));
+        assert!(!is_sealed_x25519(b"{\"-> X25519 \"}"));
     }
 }
