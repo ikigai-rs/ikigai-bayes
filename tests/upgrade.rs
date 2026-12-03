@@ -385,3 +385,143 @@ fn a_downgrade_to_0_6_and_a_re_upgrade_lose_nothing() {
     assert!(file(s.path(), "contact.json").starts_with(PQ_HEADER));
     assert_eq!(backup(s.path(), "contact"), Some(written_by_0_6));
 }
+
+/// Set in the child process `the_first_write_line_follows_the_write_it_reports` starts.
+const STDERR_CHILD: &str = "IKIGAI_BAYES_UPGRADE_STDERR_CHILD";
+
+/// Run only in that child: a model read from an X25519 file whose first write fails, then
+/// succeeds, with a marker on stderr between the two.
+#[test]
+fn stderr_child() {
+    if std::env::var_os(STDERR_CHILD).is_none() {
+        return;
+    }
+    let s = state_of("v0.6.0");
+    let crashing = Arc::new(CrashOnSave {
+        inner: DirStore::open(s.path()).unwrap(),
+        model: "contact",
+        crashed: Default::default(),
+    });
+    let store = SealedStore::new(crashing, &upgraded_key(&pq_key()));
+    let plain = store.load("contact").unwrap().unwrap();
+    assert!(store.save("contact", &plain).is_err());
+    eprintln!("MARK the first write failed");
+    store.save("contact", &plain).unwrap();
+    eprintln!("MARK the second write succeeded");
+}
+
+#[test]
+fn the_first_write_line_follows_the_write_it_reports() {
+    if std::env::var_os(STDERR_CHILD).is_some() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["stderr_child", "--exact", "--nocapture", "--test-threads=1"])
+        .env(STDERR_CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("ikigai-bayes:") || l.starts_with("MARK"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "MARK the first write failed",
+            "ikigai-bayes: sealed post-quantum (mlkem768x25519) at its first write: contact (was \
+             X25519, kept as contact.json.x25519.bak)",
+            "MARK the second write succeeded",
+        ],
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_key_that_lost_its_x25519_line_says_to_put_it_back() {
+    let s = state_of("v0.6.0");
+    let old = file(s.path(), "contact.json");
+    let pq_only = StateKey::parse(&pq_key()).unwrap();
+    let err = Bayes::open_sealed(s.path(), &pq_only, models())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("model `contact` is sealed X25519"), "{err}");
+    assert!(
+        err.contains("put the X25519 line (AGE-SECRET-KEY-1…) back in the key file beside the post-quantum one"),
+        "{err}"
+    );
+    assert!(err.contains("Migration::Reseal"), "{err}");
+    assert!(!err.contains("AGE-SECRET-KEY-PQ-1"), "{err}");
+    assert_eq!(file(s.path(), "contact.json"), old, "nothing is rewritten");
+}
+
+#[test]
+fn x25519_backups_are_removed_only_once_their_model_is_sealed_to_the_current_identity() {
+    let s = state_of("v0.6.0");
+    let pq = pq_key();
+    let old: Vec<Vec<u8>> = MODELS
+        .iter()
+        .map(|m| file(s.path(), &format!("{m}.json")))
+        .collect();
+    // A migration stopped part way: `contact` is sealed post-quantum, `retired` is still
+    // X25519, and both are backed up.
+    {
+        let crashing = Arc::new(CrashOnSave {
+            inner: DirStore::open(s.path()).unwrap(),
+            model: "retired",
+            crashed: Default::default(),
+        });
+        assert!(SealedStore::new(crashing, &upgraded_key(&pq))
+            .reseal([])
+            .is_err());
+    }
+    let sealed = || {
+        SealedStore::new(
+            Arc::new(DirStore::open(s.path()).unwrap()),
+            &upgraded_key(&pq),
+        )
+    };
+
+    assert_eq!(sealed().remove_x25519_backups([]).unwrap(), ["contact"]);
+    assert_eq!(backup(s.path(), "contact"), None);
+    assert_eq!(
+        backup(s.path(), "retired").as_ref(),
+        Some(&old[1]),
+        "a model still X25519 keeps its backup"
+    );
+
+    // A key rotated past the identity a model is sealed to keeps that model's backup too.
+    let newer = pq_key();
+    let rotated = StateKey::parse(&format!("{newer}{}{pq}", x25519_key())).unwrap();
+    let store = SealedStore::new(Arc::new(DirStore::open(s.path()).unwrap()), &rotated);
+    assert_eq!(store.reseal([]).unwrap(), ["contact", "retired"]);
+    drop(store);
+    assert!(backup(s.path(), "retired").is_some());
+    assert_eq!(
+        SealedStore::new(Arc::new(DirStore::open(s.path()).unwrap()), &rotated)
+            .remove_x25519_backups([])
+            .unwrap(),
+        ["retired"]
+    );
+    assert_eq!(backup(s.path(), "retired"), None);
+
+    // Idempotent, and the models still open with the post-quantum identities alone.
+    assert_eq!(
+        SealedStore::new(Arc::new(DirStore::open(s.path()).unwrap()), &rotated)
+            .remove_x25519_backups([])
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    let names: Vec<String> = std::fs::read_dir(s.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.ends_with(".x25519.bak")),
+        "{names:?}"
+    );
+    let pq_only = StateKey::parse(&format!("{newer}{pq}")).unwrap();
+    let bayes = Bayes::open_sealed(s.path(), &pq_only, models()).unwrap();
+    assert_eq!(answers(&bayes), expected());
+}

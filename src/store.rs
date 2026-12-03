@@ -87,6 +87,15 @@ pub trait Store: Send + Sync {
              X25519 is not rewritten: implement `Store::keep_backup` for it"
         )))
     }
+
+    /// Remove `model`'s backup ([`BACKUP_SUFFIX`]), answering whether there was one: what
+    /// [`SealedStore::remove_x25519_backups`](crate::at_rest::SealedStore::remove_x25519_backups)
+    /// does once the model is sealed post-quantum and no older release needs it. A store that
+    /// keeps no backup has none to remove, the default.
+    fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+        let _ = model;
+        Ok(false)
+    }
 }
 
 /// What a backup's name adds to its model's (`<model>.json.x25519.bak` in a [`DirStore`]): the
@@ -142,6 +151,15 @@ impl Store for MemoryStore {
             .expect("store lock")
             .insert(model.to_string(), bytes.to_vec());
         Ok(())
+    }
+
+    fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .backups
+            .lock()
+            .expect("store lock")
+            .remove(model)
+            .is_some())
     }
 }
 
@@ -352,6 +370,16 @@ mod resource {
         fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
             self.write(&self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?, bytes)
         }
+
+        /// Delete `{base}<model>.json.x25519.bak`; one that is NotFound was not there.
+        fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+            let iri = self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?;
+            match self.issue(Request::new(Verb::Delete, iri.clone())) {
+                Ok(_) => Ok(true),
+                Err(Error::NotFound(_)) => Ok(false),
+                Err(e) => Err(StoreError(format!("delete {}: {e}", iri.as_str()))),
+            }
+        }
     }
 }
 
@@ -513,6 +541,17 @@ mod dir {
                 .keep_backup(model, bytes)
                 .map_err(|e| in_dir(&self.dir, e))?;
             self.sync_dir()
+        }
+
+        /// Remove `<state>/<model>.json.x25519.bak`, then sync the directory.
+        fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+            let _guard = self.transaction.lock().expect("transaction lock");
+            let removed = self
+                .models
+                .remove_backup(model)
+                .map_err(|e| in_dir(&self.dir, e))?;
+            self.sync_dir()?;
+            Ok(removed)
         }
     }
 

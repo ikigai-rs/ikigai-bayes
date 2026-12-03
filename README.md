@@ -200,11 +200,27 @@ let bayes = ikigai_bayes::Bayes::open_sealed(
   key file and keep the X25519 line (`age-keygen -pq >> state.key`). Every model still opens;
   each is sealed post-quantum at its next write, or all at once with `Migration::Reseal`.
   Before a model sealed X25519 is first rewritten, its file is kept as
-  `<model>.json.x25519.bak`, and one line on stderr says what was done. To go back to 0.6,
-  move each backup over its `<model>.json` and drop the post-quantum line from the key (what
-  was learned since the upgrade is lost). `tests/upgrade.rs` starts this release on the state
-  every older release wrote (`tests/fixtures/upgrade/`, made by
+  `<model>.json.x25519.bak`, and once the write succeeds, one line on stderr says what was
+  done. To go back to 0.6, move each backup over its `<model>.json` and drop the post-quantum
+  line from the key (what was learned since the upgrade is lost). If the X25519 line was
+  replaced rather than kept, a model still sealed X25519 is refused with the fix: put the
+  X25519 line back beside the post-quantum one. `tests/upgrade.rs` starts this release on the
+  state every older release wrote (`tests/fixtures/upgrade/`, made by
   `scripts/make-upgrade-fixtures.sh`).
+- **When the downgrade window closes**, delete the backups and drop the X25519 line from the
+  key in the same step: the backups are X25519 (classical-only) ciphertext of whole models,
+  so until they are gone the state is not all post-quantum. With the host stopped (the state
+  directory has one writer), reseal and then remove the backups of every model sealed to the
+  current post-quantum identity:
+
+  ```rust,ignore
+  let sealed = SealedStore::new(Arc::new(DirStore::open(state_dir)?), &key);
+  sealed.reseal([])?;                  // every model sealed post-quantum
+  sealed.remove_x25519_backups([])?;   // deletes each <model>.json.x25519.bak
+  ```
+
+  A backup whose model is not yet sealed to the current identity is kept. After this, 0.6 can
+  no longer be restored from the backups.
 - A model sealed to a key the identity file does not hold is refused, never started empty. On
   unix, a key file another account could read, or replace through its directory, is refused
   with the `chmod` that fixes it.

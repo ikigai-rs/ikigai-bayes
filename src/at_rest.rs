@@ -6,7 +6,9 @@
 //! post-quantum hybrid recipient `mlkem768x25519` (ML-KEM-768 and X25519): sealed to the host's
 //! own recipient and opened with the host's own identity, as `ikigai-layers` seals its state.
 //! The files, a backup of them or a disk image are unreadable without the key, now and to an
-//! adversary who records them today and has a quantum computer later.
+//! adversary who records them today and has a quantum computer later; but for the X25519
+//! backups an upgrade from 0.5 or 0.6 keeps (`<model>.json.x25519.bak`, below), which are
+//! classical-only ciphertext of whole models until they are removed.
 //!
 //! - Each model (`<model>.json`) is ONE age file, binary, with its own random file key wrapped
 //!   to the recipient. The name keeps its suffix: what is in a file says what it is (a sealed
@@ -28,9 +30,16 @@
 //! model those releases sealed still opens with the X25519 identity, and is sealed again to the
 //! post-quantum one at its next write, or all at once by opening with [`Migration::Reseal`].
 //! Before a model sealed X25519 is first rewritten, its file is kept beside it as
-//! `<model>.json.x25519.bak` ([`BACKUP_SUFFIX`]), and one line on
+//! `<model>.json.x25519.bak` ([`BACKUP_SUFFIX`]), and once the write succeeds, one line on
 //! stderr says what was done. Moving the backups back over the models restores them for the
-//! older release.
+//! older release. A key that holds only the post-quantum identity (the X25519 line replaced,
+//! not kept) refuses a model still sealed X25519, saying to put the X25519 line back.
+//!
+//! **When the downgrade window closes**, in ONE step: remove the backups with
+//! [`SealedStore::remove_x25519_backups`] (it removes only those whose model is sealed to the
+//! current post-quantum identity, so reseal first), then drop the X25519 line from the key.
+//! Until then the backups are X25519 ciphertext, and the post-quantum claim above does not
+//! cover them.
 //!
 //! A model that is plaintext (written before its state was sealed, up to 0.4) is refused by
 //! name until the host opens once with [`Migration::Reseal`], which seals it in place (no
@@ -309,6 +318,24 @@ impl SealedStore {
             )));
         }
         age::open(bytes, &self.key.0.identities).map_err(|e| match e {
+            age::Error::NoMatchingKey
+                if is_sealed_x25519(bytes)
+                    && self.key.0.identities.iter().all(Identity::is_post_quantum) =>
+            {
+                let file = self
+                    .key
+                    .0
+                    .from
+                    .as_deref()
+                    .map_or_else(|| "the key file".to_string(), shell_word);
+                StoreError(format!(
+                    "model `{model}` is sealed X25519 (as 0.5 and 0.6 sealed it) and the state \
+                     identity holds only post-quantum identities: put the X25519 line \
+                     (AGE-SECRET-KEY-1…) back in {file} beside the post-quantum one, keeping the \
+                     post-quantum line first, then open once with the migration option \
+                     (`Migration::Reseal`) to seal it post-quantum"
+                ))
+            }
             age::Error::NoMatchingKey => StoreError(format!(
                 "model `{model}` is sealed to a key the state identity does not hold: the \
                  identity lacks the key it was sealed to"
@@ -325,23 +352,54 @@ impl SealedStore {
     }
 
     /// Before the first write of a model read from an X25519 file, keep that file as its
-    /// backup and say so on stderr.
-    fn back_up_x25519(&self, model: &str) -> Result<(), StoreError> {
-        let mut pending = self.sealed_x25519.lock().expect("x25519 set");
-        if !pending.contains(model) {
-            return Ok(());
-        }
-        if let Some(bytes) = self.inner.load(model)? {
-            if is_sealed_x25519(&bytes) {
+    /// backup. Answers whether it did: the line on stderr waits for the write it reports.
+    fn back_up_x25519(&self, model: &str) -> Result<bool, StoreError> {
+        match self.inner.load(model)? {
+            Some(bytes) if is_sealed_x25519(&bytes) => {
                 self.inner.keep_backup(model, &bytes)?;
-                eprintln!(
-                    "ikigai-bayes: sealed post-quantum (mlkem768x25519) at its first write: \
-                     {model} (was X25519, kept as {model}.json{BACKUP_SUFFIX})"
-                );
+                Ok(true)
             }
+            _ => Ok(false),
         }
-        pending.remove(model);
-        Ok(())
+    }
+
+    /// Remove the X25519 backup ([`Store::remove_backup`]) of every model already sealed to
+    /// the CURRENT post-quantum identity: every model the store has registered, and `also`.
+    /// Answers the models whose backup it removed, in order, and when it removed any, writes
+    /// one line to stderr naming them. A model not yet sealed to the current identity keeps
+    /// its backup. Running it again removes nothing more.
+    ///
+    /// Run it when the downgrade window closes, in the same step as dropping the X25519 line
+    /// from the key: until then the backups are classical-only ciphertext of whole models.
+    /// After it, no older release can be restored from them.
+    pub fn remove_x25519_backups<'a>(
+        &self,
+        also: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut models = self.inner.registered()?;
+        models.extend(also.into_iter().map(String::from));
+        models.sort();
+        models.dedup();
+        let mut removed = Vec::new();
+        let outcome = models.into_iter().try_for_each(|model| {
+            let current =
+                matches!(self.inner.load(&model)?, Some(bytes) if self.is_current(&bytes));
+            if current && self.inner.remove_backup(&model)? {
+                removed.push(model);
+            }
+            Ok(())
+        });
+        if !removed.is_empty() {
+            let what: Vec<String> = removed
+                .iter()
+                .map(|model| format!("{model}.json{BACKUP_SUFFIX}"))
+                .collect();
+            eprintln!(
+                "ikigai-bayes: removed X25519 backups of models sealed post-quantum: {}",
+                what.join(", ")
+            );
+        }
+        outcome.map(|()| removed)
     }
 }
 
@@ -360,8 +418,18 @@ impl Store for SealedStore {
 
     fn save(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
         let sealed = self.seal(model, bytes)?;
-        self.back_up_x25519(model)?;
-        self.inner.save(model, &sealed)
+        let mut pending = self.sealed_x25519.lock().expect("x25519 set");
+        let backed_up = pending.contains(model) && self.back_up_x25519(model)?;
+        self.inner.save(model, &sealed)?;
+        // Only now: a write that failed leaves the model X25519 and pending, and says nothing.
+        pending.remove(model);
+        if backed_up {
+            eprintln!(
+                "ikigai-bayes: sealed post-quantum (mlkem768x25519) at its first write: \
+                 {model} (was X25519, kept as {model}.json{BACKUP_SUFFIX})"
+            );
+        }
+        Ok(())
     }
 
     fn registered(&self) -> Result<Vec<String>, StoreError> {
@@ -370,6 +438,10 @@ impl Store for SealedStore {
 
     fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.inner.keep_backup(model, bytes)
+    }
+
+    fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+        self.inner.remove_backup(model)
     }
 }
 
