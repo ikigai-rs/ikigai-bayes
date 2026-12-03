@@ -1,0 +1,18 @@
+model contact
+messages spam 2 ham 2
+tokens 25
+cutoffs ham 0.2 spam 0.9
+tokenizer 1
+unsure 0.684351
+digest b3:cb906ed630f574f1297b1f35f101ee1febeb9011e4994f067a1cfd9c7b3e4373
+clues 3 of 3
+0.844828 discount
+0.844828 pills
+0.155172 tuesday
+
+ham 0.079684
+digest b3:2c1b74bb64d02f43d26b1e0f2f5908ce748e6a31e30b3d65aa0f4a7f51bccac4
+clues 2 of 2
+0.155172 invoice
+0.155172 meeting
+

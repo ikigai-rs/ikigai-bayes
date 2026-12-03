@@ -176,7 +176,7 @@ A host that keeps strangers' text (a public contact form, say) seals its models 
 hands over, as `ikigai-layers` seals its state:
 
 ```rust,ignore
-let key = ikigai_bayes::at_rest::StateKey::load(key_path)?;   // `age-keygen -o` writes one
+let key = ikigai_bayes::at_rest::StateKey::load(key_path)?;   // `age-keygen -pq -o` writes one
 let bayes = ikigai_bayes::Bayes::open_sealed(
     state_dir,
     &key,
@@ -184,8 +184,11 @@ let bayes = ikigai_bayes::Bayes::open_sealed(
 )?;
 ```
 
-- Each `<model>.json` is then one [age](https://age-encryption.org/v1) file (X25519), sealed to
-  the first identity in the key and opened with any of them. On disk there is no token in the
+- Each `<model>.json` is then one [age](https://age-encryption.org/v1) file sealed to the
+  post-quantum hybrid recipient `mlkem768x25519` (ML-KEM-768 and X25519) of the first
+  post-quantum identity in the key (`AGE-SECRET-KEY-PQ-1…`, from `age-keygen -pq`, age 1.3 or
+  later), and opened with any identity in it. A key with no post-quantum identity is refused,
+  with the command that adds one. On disk there is no token in the
   clear; the registry (`models`) holds only model names and stays plaintext.
 - A sealed model scores, counts and digests (`modelDigest`) exactly as it did unsealed: what is
   sealed is the same model bytes.
@@ -193,6 +196,31 @@ let bayes = ikigai_bayes::Bayes::open_sealed(
   `Bayes::open_sealed_with(state_dir, &key, Migration::Reseal, models)`, which seals every
   registered model in place, one atomic write each. The same call rotates a key: put the new
   identity first and the old one after it, reseal once, then drop the old line.
+- **Upgrading from 0.5 or 0.6**, which sealed X25519: append a post-quantum identity to the
+  key file and keep the X25519 line (`age-keygen -pq >> state.key`). Every model still opens;
+  each is sealed post-quantum at its next write, or all at once with `Migration::Reseal`.
+  Before a model sealed X25519 is first rewritten, its file is kept as
+  `<model>.json.x25519.bak`, and once the write succeeds, one line on stderr says what was
+  done. To go back to 0.6, move each backup over its `<model>.json` and drop the post-quantum
+  line from the key (what was learned since the upgrade is lost). If the X25519 line was
+  replaced rather than kept, a model still sealed X25519 is refused with the fix: put the
+  X25519 line back beside the post-quantum one. `tests/upgrade.rs` starts this release on the
+  state every older release wrote (`tests/fixtures/upgrade/`, made by
+  `scripts/make-upgrade-fixtures.sh`).
+- **When the downgrade window closes**, delete the backups and drop the X25519 line from the
+  key in the same step: the backups are X25519 (classical-only) ciphertext of whole models,
+  so until they are gone the state is not all post-quantum. With the host stopped (the state
+  directory has one writer), reseal and then remove the backups of every model sealed to the
+  current post-quantum identity:
+
+  ```rust,ignore
+  let sealed = SealedStore::new(Arc::new(DirStore::open(state_dir)?), &key);
+  sealed.reseal([])?;                  // every model sealed post-quantum
+  sealed.remove_x25519_backups([])?;   // deletes each <model>.json.x25519.bak
+  ```
+
+  A backup whose model is not yet sealed to the current identity is kept. After this, 0.6 can
+  no longer be restored from the backups.
 - A model sealed to a key the identity file does not hold is refused, never started empty. On
   unix, a key file another account could read, or replace through its directory, is refused
   with the `chmod` that fixes it.

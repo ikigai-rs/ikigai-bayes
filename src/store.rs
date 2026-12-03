@@ -74,18 +74,51 @@ pub trait Store: Send + Sync {
     fn registered(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
     }
+
+    /// Keep `bytes`, a model as an older release sealed it, as that model's backup
+    /// ([`BACKUP_SUFFIX`]), atomically, replacing an earlier backup of it: what
+    /// [`SealedStore`](crate::at_rest::SealedStore) does before it first rewrites a model sealed
+    /// X25519. A store that keeps no backup refuses, the default, and the model is then not
+    /// rewritten.
+    fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let _ = bytes;
+        Err(StoreError(format!(
+            "model `{model}`: this store keeps no backup, so a model an older release sealed \
+             X25519 is not rewritten: implement `Store::keep_backup` for it"
+        )))
+    }
+
+    /// Remove `model`'s backup ([`BACKUP_SUFFIX`]), answering whether there was one: what
+    /// [`SealedStore::remove_x25519_backups`](crate::at_rest::SealedStore::remove_x25519_backups)
+    /// does once the model is sealed post-quantum and no older release needs it. A store that
+    /// keeps no backup has none to remove, the default.
+    fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+        let _ = model;
+        Ok(false)
+    }
 }
+
+/// What a backup's name adds to its model's (`<model>.json.x25519.bak` in a [`DirStore`]): the
+/// model as an older release sealed it (X25519), kept before it was first sealed again
+/// post-quantum. Moving it back over `<model>.json` restores it for that release.
+pub const BACKUP_SUFFIX: &str = ".x25519.bak";
 
 /// A store in memory: nothing survives the process. For tests and for a host with no disk.
 #[derive(Default)]
 pub struct MemoryStore {
     models: Mutex<BTreeMap<String, Vec<u8>>>,
+    backups: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The backup [`Store::keep_backup`] last kept of `model`, if any.
+    pub fn backup(&self, model: &str) -> Option<Vec<u8>> {
+        self.backups.lock().expect("store lock").get(model).cloned()
     }
 }
 
@@ -111,6 +144,23 @@ impl Store for MemoryStore {
             .cloned()
             .collect())
     }
+
+    fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.backups
+            .lock()
+            .expect("store lock")
+            .insert(model.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .backups
+            .lock()
+            .expect("store lock")
+            .remove(model)
+            .is_some())
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -126,7 +176,7 @@ mod resource {
     use futures_executor::block_on;
     use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 
-    use super::{Store, StoreError};
+    use super::{Store, StoreError, BACKUP_SUFFIX};
     use crate::model::MAX_MODEL_BYTES;
 
     /// The largest model resource read, in bytes: the model's own bound, and room for sealing
@@ -315,6 +365,21 @@ mod resource {
                 .cloned()
                 .collect())
         }
+
+        /// `{base}<model>.json.x25519.bak`, one Sink, so as atomic as the model's own write.
+        fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            self.write(&self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?, bytes)
+        }
+
+        /// Delete `{base}<model>.json.x25519.bak`; one that is NotFound was not there.
+        fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+            let iri = self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?;
+            match self.issue(Request::new(Verb::Delete, iri.clone())) {
+                Ok(_) => Ok(true),
+                Err(Error::NotFound(_)) => Ok(false),
+                Err(e) => Err(StoreError(format!("delete {}: {e}", iri.as_str()))),
+            }
+        }
     }
 }
 
@@ -466,6 +531,27 @@ mod dir {
             let _guard = self.transaction.lock().expect("transaction lock");
             self.recover()?;
             self.models.registered()
+        }
+
+        /// `<state>/<model>.json.x25519.bak`, staged, synced and renamed, then the directory
+        /// synced, so the backup is on disk before the model is rewritten.
+        fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            let _guard = self.transaction.lock().expect("transaction lock");
+            self.models
+                .keep_backup(model, bytes)
+                .map_err(|e| in_dir(&self.dir, e))?;
+            self.sync_dir()
+        }
+
+        /// Remove `<state>/<model>.json.x25519.bak`, then sync the directory.
+        fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
+            let _guard = self.transaction.lock().expect("transaction lock");
+            let removed = self
+                .models
+                .remove_backup(model)
+                .map_err(|e| in_dir(&self.dir, e))?;
+            self.sync_dir()?;
+            Ok(removed)
         }
     }
 

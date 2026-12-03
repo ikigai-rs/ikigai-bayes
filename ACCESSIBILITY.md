@@ -25,6 +25,14 @@ how to report a barrier. It is not a conformance claim. Adapted from the
 - **Refusals** (`src/endpoints.rs`, `src/lib.rs`): a face, label, `clues=` or `digest=` outside
   its form, a message past the size bound (`refused, not truncated`), a missing `content`, a
   message never trained (`NotFound`), a model configuration that does not hold.
+- **The state key and migration** (`src/at_rest.rs`): a refusal of a key that holds no
+  post-quantum identity, which names the key file and the command that adds one
+  (`age-keygen -pq >> <key file>`) and never echoes a key; a refusal of a model still sealed
+  X25519 when the key holds only post-quantum identities, which says to put the X25519 line
+  back beside the post-quantum one; one line on stderr when models are sealed post-quantum,
+  printed only after the write succeeds, naming each model, what it was (`was X25519, kept as
+  contact.json.x25519.bak`, or `was plaintext`); and one line on stderr naming the X25519
+  backups removed. All in words, no color.
 - **`examples/confusion.rs`**: the evaluation's confusion matrix and rates, printed to a
   terminal, most rates followed by what they mean in words.
 
@@ -56,6 +64,7 @@ This reporting format follows [gonk-starter PR 91](https://github.com/ikigai-rs/
 | Host-defined labels | Pass | `cargo test`: `tests/labels.rs::yes_no_labels_reach_every_face_and_the_contract` checks custom labels in the contract, training, score faces, counts and refusals. Does not assess whether a host's labels are understandable. |
 | Typed input refusals and configuration errors | Pass | `cargo test`: `tests/resources.rs::bad_calls_are_refused_typed` checks error kinds and argument names for size, clues, face, label, missing input and digest errors; `a_bad_model_configuration_is_refused_at_open` checks selected configuration messages. Does not verify every refusal's full wording, size/bound values or suggested correction. |
 | Training outcomes, counts and model names | Pass | `cargo test`: `tests/resources.rs` checks added/unchanged/moved text, exact untraining and stats examples, and the model list. Does not evaluate comprehension or assistive technology presentation. |
+| State key refusal and migration line | Pass | `cargo test`: `tests/upgrade.rs::an_x25519_only_key_is_refused_with_the_command_that_adds_a_post_quantum_one` checks the refusal names the key file, the `age-keygen -pq >>` command and `Migration::Reseal`; `a_key_that_lost_its_x25519_line_says_to_put_it_back` checks the refusal says to put the X25519 line back and echoes no key; `the_first_write_line_follows_the_write_it_reports` checks the exact first-write stderr line, once, after the write succeeds and not after a failed one. The reseal and backup-removal stderr lines are not asserted by a test. |
 | Complete refusal wording and no-color output audit | Blocked | No complete audit of all emitted strings was run. The tests above cover selected assertions only; the output rules above remain requirements. |
 | Example confusion matrix and rate readability | Blocked | No terminal usability evaluation of `examples/confusion.rs` was run. Its space-aligned matrix limitation below remains unresolved. |
 | Automated accessibility checker | Blocked | No axe or other automated accessibility checker was run; no rendered host page or browser checker is configured in this repository. Rust tests do not replace this check. |

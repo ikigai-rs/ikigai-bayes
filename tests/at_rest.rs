@@ -25,10 +25,11 @@ const HAM: [&str; 3] = [
     "afternoon meeting rescheduled, conference upstairs",
 ];
 
+/// A new state key: post-quantum hybrid, as `age-keygen -pq` writes one.
 fn key_text() -> String {
     format!(
-        "# created by age-keygen\n{}\n",
-        Identity::generate().to_string().expose_secret()
+        "# created by age-keygen -pq\n{}\n",
+        Identity::generate_pq().to_string().expose_secret()
     )
 }
 
@@ -103,6 +104,14 @@ fn state_on_disk_carries_no_plaintext_token() {
     }
     let model = std::fs::read(s.path().join("contact.json")).unwrap();
     assert!(model.starts_with(MAGIC), "the model is one age file");
+    assert!(
+        model.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "),
+        "sealed to the post-quantum hybrid recipient"
+    );
+    assert!(
+        !model.windows(10).any(|w| w == b"-> X25519 "),
+        "and to no X25519 one"
+    );
     assert_eq!(tokens_on_disk(s.path()), Vec::<String>::new());
 
     // The same check finds them in a plaintext state, so it would catch a leak.
@@ -218,10 +227,7 @@ fn a_bad_key_is_refused_by_name_without_echoing_it() {
     let err = StateKey::parse("AGE-SECRET-KEY-1NOTAKEY\n")
         .unwrap_err()
         .to_string();
-    assert!(
-        err.contains("line 1 is not an X25519 age identity"),
-        "{err}"
-    );
+    assert!(err.contains("line 1 is not an age identity"), "{err}");
     assert!(!err.contains("NOTAKEY"), "{err}");
 
     let s = Scratch::new();
@@ -255,7 +261,7 @@ fn a_key_file_another_account_can_read_is_refused() {
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let key = StateKey::load(&path).unwrap();
-    assert!(key.recipient().starts_with("age1"));
+    assert!(key.recipient().starts_with("age1pq1"));
 
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
     let err = StateKey::load(&path).unwrap_err().to_string();
