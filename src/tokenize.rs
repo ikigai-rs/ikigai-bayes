@@ -1,11 +1,13 @@
 //! The tokenizer: a message (a body and, optionally, named fields) to the SET of tokens a model
 //! counts.
 //!
-//! A tokenizer change invalidates every model trained with the old one (the same text would
-//! count under different tokens), so the tokenizer is VERSIONED: [`TOKENIZER_VERSION`] is
-//! recorded in every model file, and a model trained with another version is refused at open
-//! rather than scored with tokens it never saw. Every rule below is pinned by a test, and
-//! changing any of them is a version bump.
+//! A tokenizer change would invalidate every model trained with the old one (the same text would
+//! count under different tokens), so the tokenizer is VERSIONED: a model records the
+//! [`Version`] it was trained with and keeps tokenizing with that version's rules, for scoring
+//! and for training, so no model ever counts tokens it was never taught to. A new model is
+//! trained with [`Version::CURRENT`]. A model trained with a version this build does not know is
+//! refused at open. Every rule below is pinned by a test, and changing any of them is a new
+//! version, whose predecessor's rules stay implemented so that the models it trained still open.
 //!
 //! # The rules (version `2`)
 //!
@@ -88,9 +90,50 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// The tokenizer's version, recorded in every model it trains. Bumped by any change to the
-/// rules in this module's documentation.
-pub const TOKENIZER_VERSION: &str = "2";
+/// The version of the rules a model is trained with, recorded in its file. A model keeps its
+/// version for as long as it exists: the token sets it holds cannot be retokenized (they are not
+/// the messages), so it is scored and trained with the rules that made them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Version {
+    /// Version `1`, which every release up to 0.6 trained with: the rules in the module
+    /// documentation, except that a URL's scheme is everything before its FIRST `://`, even one
+    /// in its path, so `www.example.com/https://other.example` is
+    /// `url-scheme:www.example.com/https` and `url-host:other.example`.
+    V1,
+    /// Version `2`: the rules in the module documentation. The scheme is `http` or `https` only
+    /// when the URL begins with it, and a bare `www.` URL is `url-scheme:none`.
+    V2,
+}
+
+impl Version {
+    /// The version a new model is trained with.
+    pub const CURRENT: Version = Version::V2;
+
+    /// Every version this build implements, oldest first.
+    pub const ALL: [Version; 2] = [Version::V1, Version::V2];
+
+    /// The version as a model file records it (`"1"`, `"2"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Version::V1 => "1",
+            Version::V2 => "2",
+        }
+    }
+
+    /// The version a model file records, if this build implements it.
+    pub fn parse(recorded: &str) -> Option<Version> {
+        Version::ALL.into_iter().find(|v| v.as_str() == recorded)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The version a new model is trained with ([`Version::CURRENT`]), as its file records it.
+pub const TOKENIZER_VERSION: &str = Version::CURRENT.as_str();
 
 /// The shortest word kept, in characters (SpamBayes: 3).
 pub const MIN_WORD: usize = 3;
@@ -142,10 +185,20 @@ impl std::error::Error for TooManyTokens {}
 
 /// Tokenize a body and its named fields into the set a model counts. `fields` are
 /// `(name, value)` pairs; a name outside [`FIELDS`] is the caller's mistake and is not checked
-/// here (the endpoints accept only declared fields).
+/// here (the endpoints accept only declared fields). The rules are [`Version::CURRENT`]'s; a
+/// model trained with another version tokenizes with [`tokenize_with`].
 pub fn tokenize(body: &str, fields: &[(&str, &str)]) -> Result<BTreeSet<String>, TooManyTokens> {
+    tokenize_with(Version::CURRENT, body, fields)
+}
+
+/// [`tokenize`] under the rules of `version`.
+pub fn tokenize_with(
+    version: Version,
+    body: &str,
+    fields: &[(&str, &str)],
+) -> Result<BTreeSet<String>, TooManyTokens> {
     let mut sink = Sink::default();
-    let shape = words(body, "", &mut sink)?;
+    let shape = words(version, body, "", &mut sink)?;
     sink.push(format!("links:{}", links_bucket(shape.links)))?;
     sink.push(format!("caps-runs:{}", caps_bucket(shape.caps_runs)))?;
     sink.push(format!(
@@ -163,7 +216,7 @@ pub fn tokenize(body: &str, fields: &[(&str, &str)]) -> Result<BTreeSet<String>,
                 None => sink.push(format!("{prefix}no-address"))?,
             }
         }
-        words(value, &prefix, &mut sink)?;
+        words(version, value, &prefix, &mut sink)?;
     }
     Ok(sink.tokens)
 }
@@ -198,7 +251,12 @@ struct Shape {
 }
 
 /// One text, word by word, every token prefixed with `prefix`.
-fn words(text: &str, prefix: &str, sink: &mut Sink) -> Result<Shape, TooManyTokens> {
+fn words(
+    version: Version,
+    text: &str,
+    prefix: &str,
+    sink: &mut Sink,
+) -> Result<Shape, TooManyTokens> {
     let mut shape = Shape::default();
     let mut in_caps_run = false;
     for raw in text.split_whitespace() {
@@ -217,7 +275,7 @@ fn words(text: &str, prefix: &str, sink: &mut Sink) -> Result<Shape, TooManyToke
         if is_url(&lowered_url) {
             shape.links += 1;
             in_caps_run = false;
-            for token in url_tokens(&lowered_url) {
+            for token in url_tokens(version, &lowered_url) {
                 sink.push(format!("{prefix}{token}"))?;
             }
             continue;
@@ -270,9 +328,12 @@ fn is_all_caps(word: &str) -> bool {
 }
 
 /// The three tokens of a lowercased URL.
-fn url_tokens(lowered: &str) -> [String; 3] {
+fn url_tokens(version: Version, lowered: &str) -> [String; 3] {
     let trimmed = lowered.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '/');
-    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+    let (scheme, rest) = if version == Version::V1 {
+        // Version 1's rule, kept for the models it trained: the first `://` anywhere.
+        trimmed.split_once("://").unwrap_or(("none", trimmed))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
         ("http", rest)
     } else if let Some(rest) = trimmed.strip_prefix("https://") {
         ("https", rest)
@@ -556,5 +617,43 @@ mod tests {
     fn the_version_is_pinned() {
         // Changing any rule above is a version bump; this line is the reminder.
         assert_eq!(TOKENIZER_VERSION, "2");
+        assert_eq!(Version::CURRENT, Version::V2);
+        assert_eq!(
+            Version::ALL.map(Version::as_str),
+            ["1", "2"],
+            "every version that trained a model stays implemented"
+        );
+        assert_eq!(Version::parse("1"), Some(Version::V1));
+        assert_eq!(Version::parse("2"), Some(Version::V2));
+        assert_eq!(Version::parse("0"), None);
+        assert_eq!(Version::parse("3"), None);
+    }
+
+    #[test]
+    fn version_1_differs_only_for_a_scheme_in_a_bare_www_path() {
+        let v1 = |body: &str| tokenize_with(Version::V1, body, &[]).unwrap();
+        let v2 = |body: &str| tokenize_with(Version::V2, body, &[]).unwrap();
+        let moved = "www.example.com/https://other.example";
+        let t = v1(moved);
+        assert!(t.contains("url-scheme:www.example.com/https"), "{t:?}");
+        assert!(t.contains("url-host:other.example"), "{t:?}");
+        let t = v2(moved);
+        assert!(t.contains("url-scheme:none"), "{t:?}");
+        assert!(t.contains("url-host:www.example.com"), "{t:?}");
+        for same in [
+            "CHEAP pills at https://www.shop.example.co.uk/buy now",
+            "http://user@10.0.0.1:8080/x and www.example.com/path?q=https",
+            "meeting about the invoice",
+        ] {
+            assert_eq!(v1(same), v2(same), "{same}");
+        }
+        let fields = [("subject", moved)];
+        let t = tokenize_with(Version::V1, "", &fields).unwrap();
+        assert!(
+            t.contains("subject:url-scheme:www.example.com/https"),
+            "{t:?}"
+        );
+        let t = tokenize_with(Version::V2, "", &fields).unwrap();
+        assert!(t.contains("subject:url-scheme:none"), "{t:?}");
     }
 }
