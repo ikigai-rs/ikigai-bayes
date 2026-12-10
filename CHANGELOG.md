@@ -2,6 +2,16 @@
 
 ## 0.7.0 (unreleased)
 
+- **Tokenizer version 2** (#16): a URL's scheme is `http` or `https` only when the URL begins
+  with it, so a bare `www.` URL with a `://` in its path is `url-scheme:none` and keeps its own
+  host. New models are trained with version 2.
+- **Fix** (ledger #4892): a model trained by any older release (tokenizer version 1) opens
+  again, instead of being refused as needing a retrain, which had broken the upgrade from every
+  release. A model keeps the tokenizer version it was trained with, for scoring and for
+  training, and `stats` and the score's JSON report the model's own version, not the build's.
+  Version 1's rules stay implemented beside version 2's (`tokenize::Version`,
+  `tokenize::tokenize_with`, `Message::tokens_with`, `Model::tokenizer`). Only a version this
+  build does not implement is refused, and the refusal names the versions it does.
 - **Post-quantum state at rest** (ledger #4714): moved to ikigai-encrypt 0.7.0. A sealed model
   is sealed to the post-quantum hybrid recipient `mlkem768x25519` (ML-KEM-768 and X25519). The
   current identity is the first post-quantum one in the key (`AGE-SECRET-KEY-PQ-1…`, from
