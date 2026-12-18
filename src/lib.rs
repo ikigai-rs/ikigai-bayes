@@ -582,8 +582,16 @@ impl Bayes {
         let models: Vec<ModelConfig> = models.into_iter().collect();
         if migration == at_rest::Migration::Reseal {
             sealed
+                .backup_tokenizer_v1(models.iter().map(ModelConfig::name))
+                .map_err(in_dir)?;
+            sealed
                 .reseal(models.iter().map(ModelConfig::name))
                 .map_err(in_dir)?;
+            for name in sealed.registered().map_err(in_dir)? {
+                if let Some(bytes) = sealed.load(&name).map_err(in_dir)? {
+                    migrate_tokenizer(&sealed, &name, bytes, false)?;
+                }
+            }
         }
         Bayes::with_store(Arc::new(sealed), models)
     }
@@ -619,8 +627,12 @@ impl Bayes {
                 .load(&name)
                 .map_err(|e| OpenError(format!("model `{name}`: {e}")))?
             {
-                Some(bytes) => Model::from_bytes(&name, &bytes)
-                    .map_err(|e| OpenError(format!("model `{name}`: its file is refused: {e}")))?,
+                Some(bytes) => {
+                    let bytes = migrate_tokenizer(store.as_ref(), &name, bytes, true)?;
+                    Model::from_bytes(&name, &bytes).map_err(|e| {
+                        OpenError(format!("model `{name}`: its file is refused: {e}"))
+                    })?
+                }
                 None => {
                     // New: created now, so that from here on it exists and a missing file is
                     // a loss the store can name.
@@ -660,6 +672,34 @@ impl Bayes {
 
     pub(crate) fn store(&self) -> &Arc<dyn Store> {
         &self.store
+    }
+}
+
+fn migrate_tokenizer(
+    store: &dyn Store,
+    name: &str,
+    bytes: Vec<u8>,
+    replace_backup: bool,
+) -> Result<Vec<u8>, OpenError> {
+    let migration = Model::migrate_v1(name, &bytes)
+        .map_err(|e| OpenError(format!("model `{name}`: its file is refused: {e}; restore a compatible backup before reopening")))?;
+    if let Some((migrated, counts)) = migration {
+        store
+            .keep_tokenizer_backup(name, &bytes, replace_backup)
+            .map_err(|e| {
+                OpenError(format!(
+                    "model `{name}`: backup failed: {e}; restore access to the backup and reopen"
+                ))
+            })?;
+        store.save(name, &migrated).map_err(|e| {
+            OpenError(format!(
+                "model `{name}`: migration write failed: {e}; fix the store and reopen to resume"
+            ))
+        })?;
+        eprintln!("ikigai-bayes: migrated tokenizer 1 to 2 for {name}: {} token occurrences renamed, {} dropped", counts.renamed, counts.dropped);
+        Ok(migrated)
+    } else {
+        Ok(bytes)
     }
 }
 

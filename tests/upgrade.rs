@@ -93,6 +93,17 @@ fn expected() -> String {
     std::fs::read_to_string(fixtures().join("v0.6.0/answers.txt")).unwrap()
 }
 
+fn comparable(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            !line.starts_with("modelDigest ")
+                && !line.starts_with("tokenizer ")
+                && !line.starts_with("tokenizer migration ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 #[test]
 fn every_release_wrote_the_same_model_and_said_so() {
     let without_digest = |text: String| -> String {
@@ -127,7 +138,11 @@ fn every_release_upgrades_by_a_reseal_to_post_quantum() {
             [ModelConfig::new("contact")],
         )
         .unwrap_or_else(|e| panic!("{tag}: {e}"));
-        assert_eq!(answers(&bayes), expected(), "{tag}");
+        assert_eq!(
+            comparable(&answers(&bayes)),
+            comparable(&expected()),
+            "{tag}"
+        );
         drop(bayes);
         for (model, old) in MODELS.iter().zip(&before) {
             let now = file(s.path(), &format!("{model}.json"));
@@ -174,50 +189,31 @@ fn every_release_upgrades_by_a_reseal_to_post_quantum() {
         let pq_only = StateKey::parse(&pq).unwrap();
         let bayes = Bayes::open_sealed(s.path(), &pq_only, models())
             .unwrap_or_else(|e| panic!("{tag}: {e}"));
-        assert_eq!(answers(&bayes), expected(), "{tag}");
+        assert_eq!(
+            comparable(&answers(&bayes)),
+            comparable(&expected()),
+            "{tag}"
+        );
     }
 }
 
 #[test]
-fn an_x25519_model_opens_and_is_sealed_post_quantum_at_its_next_write() {
+fn an_x25519_v1_model_is_migrated_and_sealed_when_opened() {
     for (tag, sealed) in TAGS {
         if !sealed {
             continue;
         }
         let s = state_of(tag);
         let old = file(s.path(), "contact.json");
-        let bayes = Bayes::open_sealed(s.path(), &upgraded_key(&pq_key()), models())
-            .unwrap_or_else(|e| panic!("{tag}: {e}"));
-        assert_eq!(answers(&bayes), expected(), "{tag}");
+        let bayes = Bayes::open_sealed(s.path(), &upgraded_key(&pq_key()), models()).unwrap();
         assert_eq!(
-            file(s.path(), "contact.json"),
-            old,
-            "{tag}: reading rewrites nothing"
-        );
-        assert_eq!(backup(s.path(), "contact"), None, "{tag}");
-
-        train(&kernel(&bayes), "contact", "cheap pills again", "spam");
-        assert!(
-            file(s.path(), "contact.json").starts_with(PQ_HEADER),
+            comparable(&answers(&bayes)),
+            comparable(&expected()),
             "{tag}"
         );
-        assert_eq!(
-            backup(s.path(), "contact"),
-            Some(old),
-            "{tag}: kept before the write"
-        );
-        let retired = file(s.path(), "retired.json");
-        assert!(
-            retired.starts_with(X25519_HEADER),
-            "{tag}: a model not written stays"
-        );
-        assert_eq!(backup(s.path(), "retired"), None, "{tag}");
-
-        // The second write keeps the backup it took before the first.
-        let first_backup = backup(s.path(), "contact");
-        train(&kernel(&bayes), "contact", "planning meeting again", "ham");
-        assert_eq!(backup(s.path(), "contact"), first_backup, "{tag}");
-        assert!(answers(&bayes).contains("messages spam 3 ham 3"), "{tag}");
+        assert!(file(s.path(), "contact.json").starts_with(PQ_HEADER));
+        assert_eq!(backup(s.path(), "contact"), Some(old.clone()));
+        assert_eq!(file(s.path(), "contact.json.tokenizer-v1.bak"), old);
     }
 }
 
@@ -256,7 +252,7 @@ fn an_x25519_only_key_is_refused_with_the_command_that_adds_a_post_quantum_one()
         let key = StateKey::load(&path).unwrap();
         assert_eq!(key.recipient(), pq.to_public().to_string());
         let bayes = Bayes::open_sealed_with(s.path(), &key, Migration::Reseal, models()).unwrap();
-        assert_eq!(answers(&bayes), expected());
+        assert_eq!(comparable(&answers(&bayes)), comparable(&expected()));
     }
     #[cfg(not(unix))]
     assert_eq!(file(s.path(), "contact.json"), old);
@@ -288,6 +284,14 @@ impl Store for CrashOnSave {
     fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.inner.keep_backup(model, bytes)
     }
+    fn keep_tokenizer_backup(
+        &self,
+        model: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        self.inner.keep_tokenizer_backup(model, bytes, replace)
+    }
 }
 
 #[test]
@@ -316,7 +320,7 @@ fn a_migration_interrupted_part_way_is_resumed_by_running_it_again() {
 
     let bayes =
         Bayes::open_sealed_with(s.path(), &upgraded_key(&pq), Migration::Reseal, models()).unwrap();
-    assert_eq!(answers(&bayes), expected());
+    assert_eq!(comparable(&answers(&bayes)), comparable(&expected()));
     drop(bayes);
     for (model, old) in MODELS.iter().zip(&old) {
         assert!(file(s.path(), &format!("{model}.json")).starts_with(PQ_HEADER));
@@ -372,18 +376,22 @@ fn a_downgrade_to_0_6_and_a_re_upgrade_lose_nothing() {
     let bayes =
         Bayes::open_sealed_with(s.path(), &upgraded_key(&pq), Migration::Reseal, models()).unwrap();
     assert_eq!(
-        text(
+        comparable(&text(
             &kernel(&bayes),
             Verb::Source,
             "urn:bayes:contact:stats",
             &[]
-        ),
-        stats
+        )),
+        comparable(&stats)
     );
-    assert!(stats.contains("messages spam 2 ham 3"), "{stats}");
+    assert!(stats.contains("messages spam 3 ham 3"), "{stats}");
     drop(bayes);
     assert!(file(s.path(), "contact.json").starts_with(PQ_HEADER));
-    assert_eq!(backup(s.path(), "contact"), Some(written_by_0_6));
+    assert_eq!(backup(s.path(), "contact"), Some(written_by_0_6.clone()));
+    assert_eq!(
+        file(s.path(), "contact.json.tokenizer-v1.bak"),
+        written_by_0_6
+    );
 }
 
 /// Set in the child process `the_first_write_line_follows_the_write_it_reports` starts.
@@ -523,5 +531,114 @@ fn x25519_backups_are_removed_only_once_their_model_is_sealed_to_the_current_ide
     );
     let pq_only = StateKey::parse(&format!("{newer}{pq}")).unwrap();
     let bayes = Bayes::open_sealed(s.path(), &pq_only, models()).unwrap();
-    assert_eq!(answers(&bayes), expected());
+    assert_eq!(comparable(&answers(&bayes)), comparable(&expected()));
+}
+
+#[test]
+fn tokenizer_migration_recovers_after_backup_and_failed_write() {
+    let s = state_of("v0.4.0");
+    let original = file(s.path(), "contact.json");
+    {
+        let crashing = Arc::new(CrashOnSave {
+            inner: DirStore::open(s.path()).unwrap(),
+            model: "contact",
+            crashed: Default::default(),
+        });
+        let error = Bayes::with_store(crashing, [ModelConfig::new("contact")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fix the store and reopen"), "{error}");
+    }
+    assert_eq!(file(s.path(), "contact.json"), original);
+    assert_eq!(file(s.path(), "contact.json.tokenizer-v1.bak"), original);
+    let bayes = Bayes::open(s.path(), [ModelConfig::new("contact")]).unwrap();
+    assert_eq!(comparable(&answers(&bayes)), comparable(&expected()));
+    let stats = text(
+        &kernel(&bayes),
+        Verb::Source,
+        "urn:bayes:contact:stats",
+        &[],
+    );
+    assert!(
+        stats.contains("tokenizer migration renamed 1 dropped 2"),
+        "{stats}"
+    );
+    drop(bayes);
+    let migrated = file(s.path(), "contact.json");
+    drop(Bayes::open(s.path(), [ModelConfig::new("contact")]).unwrap());
+    assert_eq!(file(s.path(), "contact.json"), migrated);
+    assert_eq!(file(s.path(), "contact.json.tokenizer-v1.bak"), original);
+}
+
+const TOKENIZER_STDERR_CHILD: &str = "IKIGAI_BAYES_TOKENIZER_STDERR_CHILD";
+
+#[test]
+fn tokenizer_stderr_child() {
+    if std::env::var_os(TOKENIZER_STDERR_CHILD).is_none() {
+        return;
+    }
+    let s = state_of("v0.4.0");
+    let crashing = Arc::new(CrashOnSave {
+        inner: DirStore::open(s.path()).unwrap(),
+        model: "contact",
+        crashed: Default::default(),
+    });
+    assert!(Bayes::with_store(crashing, [ModelConfig::new("contact")]).is_err());
+    eprintln!("MARK failed");
+    let bayes = Bayes::open(s.path(), [ModelConfig::new("contact")]).unwrap();
+    let stats = text(
+        &kernel(&bayes),
+        Verb::Source,
+        "urn:bayes:contact:stats",
+        &[("as", "application/json")],
+    );
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["tokenizerMigration"]["renamed"], 1);
+    assert_eq!(stats["tokenizerMigration"]["dropped"], 2);
+    eprintln!("MARK succeeded");
+    drop(bayes);
+    drop(Bayes::open(s.path(), [ModelConfig::new("contact")]).unwrap());
+}
+
+#[test]
+fn tokenizer_migration_line_follows_the_successful_write_only_once() {
+    if std::env::var_os(TOKENIZER_STDERR_CHILD).is_some() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "tokenizer_stderr_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(TOKENIZER_STDERR_CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("ikigai-bayes:") || line.starts_with("MARK"))
+        .collect();
+    assert_eq!(lines, ["MARK failed", "ikigai-bayes: migrated tokenizer 1 to 2 for contact: 1 token occurrences renamed, 2 dropped", "MARK succeeded"]);
+}
+
+#[test]
+fn opening_an_unknown_tokenizer_refuses_without_rewriting() {
+    let s = state_of("v0.4.0");
+    let path = s.path().join("contact.json");
+    let old = std::fs::read_to_string(&path).unwrap();
+    let unknown = old.replace("\"tokenizer\":\"1\"", "\"tokenizer\":\"3\"");
+    assert_ne!(old, unknown);
+    std::fs::write(&path, &unknown).unwrap();
+    let error = Bayes::open(s.path(), [ModelConfig::new("contact")])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("version 3") && error.contains("restore a compatible backup"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unknown);
+    assert!(!s.path().join("contact.json.tokenizer-v1.bak").exists());
 }

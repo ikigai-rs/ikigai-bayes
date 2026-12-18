@@ -23,6 +23,7 @@ fn write_upgrade_fixture() {
     for (m, label) in [
         ("cheap pills discount pharmacy, purchase immediately", "spam"),
         ("lottery winnings waiting, transfer processing fee", "spam"),
+        ("special offer www.example.com/path://redirect.invalid/deal", "spam"),
         ("quarterly planning meeting tuesday afternoon", "ham"),
         ("invoice attached regarding consulting engagement", "ham"),
     ] {

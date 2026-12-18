@@ -1,6 +1,6 @@
 model contact
-messages spam 2 ham 2
-tokens 25
+messages spam 3 ham 2
+tokens 31
 cutoffs ham 0.2 spam 0.9
 tokenizer 1
 unsure 0.684351

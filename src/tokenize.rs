@@ -270,7 +270,7 @@ fn is_all_caps(word: &str) -> bool {
 }
 
 /// The three tokens of a lowercased URL.
-fn url_tokens(lowered: &str) -> [String; 3] {
+pub(crate) fn url_tokens(lowered: &str) -> [String; 3] {
     let trimmed = lowered.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '/');
     let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
         ("http", rest)

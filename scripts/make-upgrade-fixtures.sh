@@ -24,7 +24,7 @@ for tag in $tags; do
     if [ -f "$src/src/at_rest.rs" ]; then flags="--cfg sealed"; fi
     (cd "$src" && RUSTFLAGS="$flags --check-cfg=cfg(sealed)" FIXTURE_OUT="$out" \
         FIXTURE_KEY="$root/tests/fixtures/upgrade/x25519.key" \
-        CARGO_TARGET_DIR="$work/target-$tag" \
+        CARGO_TARGET_DIR="$work/target" \
         cargo test --quiet --test zz_upgrade_fixture)
     rm -f "$out/state/LOCK"
     echo "$tag: $(ls "$out/state" | tr '\n' ' ')"

@@ -88,6 +88,20 @@ pub trait Store: Send + Sync {
         )))
     }
 
+    /// Atomically keep the original version 1 file before its first rewrite as
+    /// [`TOKENIZER_BACKUP_SUFFIX`]. If `replace` is false, preserve an existing backup; if true,
+    /// replace it with this version of the old file. A store without this operation refuses the
+    /// migration so the host can implement it and reopen without losing the original.
+    fn keep_tokenizer_backup(
+        &self,
+        model: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        let _ = (bytes, replace);
+        Err(StoreError(format!("model `{model}`: this store cannot back up a tokenizer version 1 file; implement Store::keep_tokenizer_backup before reopening")))
+    }
+
     /// Remove `model`'s backup ([`BACKUP_SUFFIX`]), answering whether there was one: what
     /// [`SealedStore::remove_x25519_backups`](crate::at_rest::SealedStore::remove_x25519_backups)
     /// does once the model is sealed post-quantum and no older release needs it. A store that
@@ -103,11 +117,15 @@ pub trait Store: Send + Sync {
 /// post-quantum. Moving it back over `<model>.json` restores it for that release.
 pub const BACKUP_SUFFIX: &str = ".x25519.bak";
 
+/// Suffix of the original tokenizer version 1 file.
+pub const TOKENIZER_BACKUP_SUFFIX: &str = ".tokenizer-v1.bak";
+
 /// A store in memory: nothing survives the process. For tests and for a host with no disk.
 #[derive(Default)]
 pub struct MemoryStore {
     models: Mutex<BTreeMap<String, Vec<u8>>>,
     backups: Mutex<BTreeMap<String, Vec<u8>>>,
+    tokenizer_backups: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl MemoryStore {
@@ -153,6 +171,19 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn keep_tokenizer_backup(
+        &self,
+        model: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        let mut backups = self.tokenizer_backups.lock().expect("store lock");
+        if replace || !backups.contains_key(model) {
+            backups.insert(model.to_string(), bytes.to_vec());
+        }
+        Ok(())
+    }
+
     fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
         Ok(self
             .backups
@@ -176,7 +207,7 @@ mod resource {
     use futures_executor::block_on;
     use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 
-    use super::{Store, StoreError, BACKUP_SUFFIX};
+    use super::{Store, StoreError, BACKUP_SUFFIX, TOKENIZER_BACKUP_SUFFIX};
     use crate::model::MAX_MODEL_BYTES;
 
     /// The largest model resource read, in bytes: the model's own bound, and room for sealing
@@ -371,6 +402,26 @@ mod resource {
             self.write(&self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?, bytes)
         }
 
+        fn keep_tokenizer_backup(
+            &self,
+            model: &str,
+            bytes: &[u8],
+            replace: bool,
+        ) -> Result<(), StoreError> {
+            let iri = self.iri(&format!("{model}.json{TOKENIZER_BACKUP_SUFFIX}"))?;
+            if replace {
+                return self.write(&iri, bytes);
+            }
+            match self.issue(Request::new(Verb::Source, iri.clone())) {
+                Ok(_) => Ok(()),
+                Err(Error::NotFound(_)) => self.write(&iri, bytes),
+                Err(e) => Err(StoreError(format!(
+                    "read {}: {e}; restore access to the backup and reopen",
+                    iri.as_str()
+                ))),
+            }
+        }
+
         /// Delete `{base}<model>.json.x25519.bak`; one that is NotFound was not there.
         fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {
             let iri = self.iri(&format!("{model}.json{BACKUP_SUFFIX}"))?;
@@ -539,6 +590,19 @@ mod dir {
             let _guard = self.transaction.lock().expect("transaction lock");
             self.models
                 .keep_backup(model, bytes)
+                .map_err(|e| in_dir(&self.dir, e))?;
+            self.sync_dir()
+        }
+
+        fn keep_tokenizer_backup(
+            &self,
+            model: &str,
+            bytes: &[u8],
+            replace: bool,
+        ) -> Result<(), StoreError> {
+            let _guard = self.transaction.lock().expect("transaction lock");
+            self.models
+                .keep_tokenizer_backup(model, bytes, replace)
                 .map_err(|e| in_dir(&self.dir, e))?;
             self.sync_dir()
         }
