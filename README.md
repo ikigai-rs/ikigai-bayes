@@ -170,7 +170,12 @@ The **state directory is the host's**: no environment variable, no hidden path u
   as they were.
 - **Missing or corrupt is refused by name.** Only a NEW model (not in the registry, no file)
   starts empty. A registered model whose file is gone, a file that does not parse, another model's
-  file, or one trained by another tokenizer version stops the host at open.
+  file, or one trained by an unknown tokenizer version stops the host at open. Version 1 models
+  are migrated to version 2, with the original kept as `<model>.json.tokenizer-v1.bak` before
+  rewriting. The backup has the original file's protection: it may be plaintext or X25519
+  ciphertext. Protect it like model state and remove it when it is no longer needed. Stats and
+  stderr report token occurrences renamed and dropped; ambiguous URL host and domain tokens may
+  be dropped because the original messages are not stored.
 - ⚠ The state holds the token set of every trained message (that is what makes untraining by
   digest exact), so it is as sensitive as a bag of words of those messages. `Bayes::open` makes
   the state directory `0700`; seal it at rest as well (below).

@@ -2,6 +2,13 @@
 
 ## 0.7.0 (unreleased)
 
+- Tokenizer version 1 models migrate to version 2 when opened, preserving per-message counts and
+  reporting renamed and dropped token occurrences in stats and one stderr line. Ambiguous URL
+  host and domain tokens in affected fields are dropped because the original messages are not
+  stored. The original file is kept as `<model>.json.tokenizer-v1.bak` before any rewrite.
+  This backup can be plaintext or X25519 ciphertext, so protect it as model state and remove it
+  when the downgrade window closes. A store without backup support refuses with instructions.
+
 - **Post-quantum state at rest** (ledger #4714): moved to ikigai-encrypt 0.7.0. A sealed model
   is sealed to the post-quantum hybrid recipient `mlkem768x25519` (ML-KEM-768 and X25519). The
   current identity is the first post-quantum one in the key (`AGE-SECRET-KEY-PQ-1…`, from
@@ -34,7 +41,8 @@ which 0.6 cannot open), and an X25519-only key that 0.6 accepted is refused.
   current post-quantum identity) and drop the X25519 line from the key. Until the backups are
   deleted they are X25519 ciphertext of whole models, and the state is not all post-quantum.
 - From 0.1 to 0.4 (plaintext state): create a post-quantum key (`age-keygen -pq -o <key file>`)
-  and open once with `Migration::Reseal`, as before. No backup is kept of a plaintext model.
+  and open once with `Migration::Reseal`, as before. The version 1 backup is plaintext; protect
+  it as model state and remove it when no longer needed.
 - Back to 0.6: move each `<model>.json.x25519.bak` over `<model>.json` and remove the
   post-quantum line from the key. What was learned after the upgrade is lost.
 

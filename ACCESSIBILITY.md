@@ -21,7 +21,9 @@ how to report a barrier. It is not a conformance claim. Adapted from the
 - **A training outcome** from `:train` and `:untrain`: `added …`, `moved … from … to …`,
   `unchanged …: already …` or what was removed, then the message counts.
 - **Counts** from `:stats` (`model`, `messages`, `tokens`, `cutoffs`, `tokenizer`,
-  `modelDigest`, one per line), and the model names from `urn:bayes:models`, one per line.
+  `modelDigest`, one per line), and the model names from `urn:bayes:models`, one per line. A
+  migrated model also reports the numbers of token occurrences renamed and dropped; JSON uses
+  `tokenizerMigration` with `renamed` and `dropped` fields.
 - **Refusals** (`src/endpoints.rs`, `src/lib.rs`): a face, label, `clues=` or `digest=` outside
   its form, a message past the size bound (`refused, not truncated`), a missing `content`, a
   message never trained (`NotFound`), a model configuration that does not hold.
@@ -32,7 +34,8 @@ how to report a barrier. It is not a conformance claim. Adapted from the
   back beside the post-quantum one; one line on stderr when models are sealed post-quantum,
   printed only after the write succeeds, naming each model, what it was (`was X25519, kept as
   contact.json.x25519.bak`, or `was plaintext`); and one line on stderr naming the X25519
-  backups removed. All in words, no color.
+  backups removed. A tokenizer migration reports its model and the numbers of token occurrences
+  renamed and dropped on one line after the write succeeds. All in words, no color.
 - **`examples/confusion.rs`**: the evaluation's confusion matrix and rates, printed to a
   terminal, most rates followed by what they mean in words.
 

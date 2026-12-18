@@ -42,9 +42,11 @@
 //! cover them.
 //!
 //! A model that is plaintext (written before its state was sealed, up to 0.4) is refused by
-//! name until the host opens once with [`Migration::Reseal`], which seals it in place (no
-//! backup is kept of it: a plaintext copy is what sealing removes). A model sealed to a key the
-//! identity file does not hold is refused, never started empty.
+//! name until the host opens once with [`Migration::Reseal`], which seals it in place. A
+//! tokenizer version 1 file is backed up before the first rewrite as
+//! `<model>.json.tokenizer-v1.bak`. A plaintext original leaves a plaintext backup, and an X25519
+//! original leaves an X25519 backup: protect them as model state and remove them when no longer
+//! needed. A model sealed to a key the identity file does not hold is refused, never started empty.
 //!
 //! What this does NOT protect against: the running host, which holds the counts in memory to
 //! score, and anyone who holds the identity file.
@@ -235,6 +237,44 @@ impl SealedStore {
             key: key.clone(),
             sealed_x25519: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Preserve old files before a reseal can rewrite them.
+    pub(crate) fn backup_tokenizer_v1<'a>(
+        &self,
+        also: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), StoreError> {
+        let mut models = self.inner.registered()?;
+        models.extend(also.into_iter().map(String::from));
+        models.sort();
+        models.dedup();
+        for model in models {
+            let Some(raw) = self.inner.load(&model)? else {
+                continue;
+            };
+            let plain = if is_plaintext(&raw) {
+                raw.clone()
+            } else {
+                self.open(&model, &raw)?
+            };
+            let migration = crate::model::Model::migrate_v1(&model, &plain).map_err(|e| {
+                StoreError(format!(
+                    "model `{model}`: {e}; restore a compatible backup before reopening"
+                ))
+            })?;
+            if migration.is_none() {
+                crate::model::Model::from_bytes(&model, &plain)
+                    .map_err(|e| StoreError(format!("model `{model}`: {e}")))?;
+            }
+            if migration.is_some() {
+                self.inner.keep_tokenizer_backup(
+                    &model,
+                    &raw,
+                    is_plaintext(&raw) || is_sealed_x25519(&raw),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Seal in place, to the current identity, every model that is plaintext or sealed only to
@@ -438,6 +478,20 @@ impl Store for SealedStore {
 
     fn keep_backup(&self, model: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.inner.keep_backup(model, bytes)
+    }
+
+    fn keep_tokenizer_backup(
+        &self,
+        model: &str,
+        _bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        let raw = self.inner.load(model)?.ok_or_else(|| {
+            StoreError(format!(
+                "model `{model}` disappeared; restore it from backup before reopening"
+            ))
+        })?;
+        self.inner.keep_tokenizer_backup(model, &raw, replace)
     }
 
     fn remove_backup(&self, model: &str) -> Result<bool, StoreError> {

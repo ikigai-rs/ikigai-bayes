@@ -269,6 +269,16 @@ pub struct Model {
     digest: OnceLock<ContentId>,
     // Size of the compact JSON with the real model name, not the digest encoding.
     encoded_len: usize,
+    migration: Option<MigrationCounts>,
+}
+
+/// Token occurrences changed while upgrading a version 1 model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationCounts {
+    /// Old token occurrences renamed, per message.
+    pub renamed: usize,
+    /// Old token occurrences discarded, per message.
+    pub dropped: usize,
 }
 
 impl PartialEq for Model {
@@ -279,6 +289,7 @@ impl PartialEq for Model {
             && self.counts == other.counts
             && self.nspam == other.nspam
             && self.nham == other.nham
+            && self.migration == other.migration
     }
 }
 impl Eq for Model {}
@@ -316,6 +327,8 @@ struct File<S, M> {
     #[serde(default, skip_serializing_if = "Labels::is_default")]
     labels: Labels,
     messages: M,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration: Option<MigrationCounts>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -365,6 +378,7 @@ impl Model {
             nham: 0,
             digest: OnceLock::new(),
             encoded_len,
+            migration: None,
         }
     }
 
@@ -376,7 +390,13 @@ impl Model {
             tokenizer: TOKENIZER_VERSION,
             labels: labels.clone(),
             messages,
+            migration: None,
         }
+    }
+
+    /// Counts from the tokenizer migration, if this model was migrated.
+    pub fn migration_counts(&self) -> Option<MigrationCounts> {
+        self.migration
     }
 
     /// The model's declared labels.
@@ -628,8 +648,78 @@ impl Model {
                 tokens: t.tokens.as_slice(),
             })
             .collect();
-        let file = Self::file(name, &self.labels, messages);
+        let mut file = Self::file(name, &self.labels, messages);
+        file.migration = self.migration;
         serde_json::to_vec(&file).expect("a model always serializes")
+    }
+
+    /// Convert a version 1 file, after validating it, without touching its store.
+    pub(crate) fn migrate_v1(
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<Option<(Vec<u8>, MigrationCounts)>, String> {
+        if bytes.len() > MAX_MODEL_BYTES {
+            return Err(format!(
+                "{} bytes, past the bound of {MAX_MODEL_BYTES}",
+                bytes.len()
+            ));
+        }
+        let mut file: File<String, Vec<FileMessage<Vec<String>>>> =
+            serde_json::from_slice(bytes).map_err(|e| format!("not a model: {e}"))?;
+        if file.tokenizer != "1" {
+            return Ok(None);
+        }
+        if file.migration.is_some() {
+            return Err(
+                "version 1 file unexpectedly holds migration counts; restore a compatible backup"
+                    .into(),
+            );
+        }
+        file.tokenizer = TOKENIZER_VERSION.to_string();
+        // Validate all original tokens and bounds before the conversion can discard anything.
+        let original = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
+        Self::from_bytes(name, &original)?;
+        let mut counts = MigrationCounts {
+            renamed: 0,
+            dropped: 0,
+        };
+        for message in &mut file.messages {
+            let mut affected = BTreeSet::new();
+            let mut additions = BTreeSet::new();
+            for token in &message.tokens {
+                if let Some((prefix, scheme)) = token.split_once("url-scheme:") {
+                    if scheme.starts_with("www.") {
+                        affected.insert(prefix.to_string());
+                        for new in crate::tokenize::url_tokens(scheme) {
+                            additions.insert(format!("{prefix}{new}"));
+                        }
+                    }
+                }
+            }
+            let mut tokens = BTreeSet::new();
+            for token in &message.tokens {
+                let wrong_scheme = token
+                    .split_once("url-scheme:")
+                    .is_some_and(|(_, scheme)| scheme.starts_with("www."));
+                let ambiguous_host = affected.iter().any(|prefix| {
+                    token.starts_with(&format!("{prefix}url-host:"))
+                        || token.starts_with(&format!("{prefix}url-domain:"))
+                });
+                if wrong_scheme {
+                    counts.renamed += 1;
+                } else if ambiguous_host {
+                    counts.dropped += 1;
+                } else {
+                    tokens.insert(token.clone());
+                }
+            }
+            tokens.extend(additions);
+            message.tokens = tokens.into_iter().collect();
+        }
+        file.migration = Some(counts);
+        let migrated = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
+        Self::from_bytes(name, &migrated)?;
+        Ok(Some((migrated, counts)))
     }
 
     /// Read a model file, refusing anything this crate would not have written: another format or
@@ -659,8 +749,8 @@ impl Model {
         if file.tokenizer != TOKENIZER_VERSION {
             return Err(format!(
                 "trained with tokenizer version {}, and this build tokenizes with version \
-                 {TOKENIZER_VERSION}: the same text would count under different tokens, so the \
-                 model must be retrained",
+                 {TOKENIZER_VERSION}: the same text would count under different tokens; \
+                 restore a compatible backup or use a build that understands this tokenizer version",
                 file.tokenizer
             ));
         }
@@ -671,6 +761,14 @@ impl Model {
             ));
         }
         let mut model = Model::with_labels(name, file.labels);
+        model.migration = file.migration;
+        if model.migration.is_some() {
+            model.encoded_len = serialized_len(&{
+                let mut empty = Self::file(name, &model.labels, [(); 0]);
+                empty.migration = model.migration;
+                empty
+            });
+        }
         for m in file.messages {
             let digest = ContentId::parse(&m.digest)
                 .map_err(|e| format!("message digest `{}`: {e}", m.digest))?;
@@ -714,6 +812,57 @@ mod tests {
 
     fn t(s: &str) -> BTreeSet<String> {
         tokenize(s, &[]).unwrap()
+    }
+
+    #[test]
+    fn tokenizer_migration_merges_and_discards_ambiguous_url_tokens() {
+        let mut model = Model::new("m");
+        let old = [
+            "url-scheme:www.example.com/path",
+            "url-scheme:none",
+            "url-host:redirect.invalid",
+            "url-domain:redirect.invalid",
+            "url-host:other.example",
+            "url-domain:other.example",
+            "links:2",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        model.train(d("one"), Label::Spam, &old).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&model.to_bytes()).unwrap();
+        file["tokenizer"] = "1".into();
+        let (bytes, counts) = Model::migrate_v1("m", &serde_json::to_vec(&file).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            counts,
+            MigrationCounts {
+                renamed: 1,
+                dropped: 4
+            }
+        );
+        let converted = Model::from_bytes("m", &bytes).unwrap();
+        assert_eq!(converted.counts("url-scheme:none"), (1, 0));
+        assert_eq!(converted.counts("url-host:www.example.com"), (1, 0));
+        assert_eq!(converted.counts("url-domain:example.com"), (1, 0));
+        assert_eq!(converted.counts("url-host:redirect.invalid"), (0, 0));
+        assert_eq!(converted.migration_counts(), Some(counts));
+        assert!(Model::migrate_v1("m", &bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_tokenizer_version_remains_refused() {
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&Model::new("m").to_bytes()).unwrap();
+        file["tokenizer"] = "3".into();
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(Model::migrate_v1("m", &bytes).unwrap().is_none());
+        let error = Model::from_bytes("m", &bytes).unwrap_err();
+        assert!(
+            error.contains("version 3") && error.contains("restore a compatible backup"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -802,7 +951,7 @@ mod tests {
             .contains("model `contact`'s file"));
         assert!(
             refused(&good.replace("\"tokenizer\":\"2\"", "\"tokenizer\":\"1\""))
-                .contains("retrained")
+                .contains("restore a compatible backup")
         );
         assert!(refused(&good.replace("\"version\":1", "\"version\":2")).contains("format"));
         assert!(refused(&good.replace("\"digest\":\"b3:", "\"digest\":\"md5:")).contains("digest"));

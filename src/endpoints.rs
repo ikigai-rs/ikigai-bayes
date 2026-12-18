@@ -588,27 +588,34 @@ fn stats(slot: Arc<Slot>) -> FnEndpoint {
     );
     FnEndpoint::new(format!("bayes-{name}-stats"), move |inv| {
         let face = face(inv, &PLAIN_FACES)?;
-        let (nspam, nham, tokens, model_digest) = {
+        let (nspam, nham, tokens, model_digest, migration) = {
             let model = slot.model.lock().expect("model lock");
-            (model.nspam(), model.nham(), model.distinct_tokens(), model.digest())
+            (model.nspam(), model.nham(), model.distinct_tokens(), model.digest(), model.migration_counts())
         };
         hang_from_model(inv, &slot.name);
         let s = &slot.settings;
         let body = if face == JSON {
-            json!({
+            let mut result = json!({
                 "cutoffs": named_pair(&slot.labels, s.spam_cutoff, s.ham_cutoff),
                 "messages": named_pair(&slot.labels, nspam, nham),
                 "model": slot.name,
                 "modelDigest": model_digest.to_string(),
                 "tokenizer": TOKENIZER_VERSION,
                 "tokens": tokens,
-            })
-            .to_string()
+            });
+            if let Some(counts) = migration {
+                result["tokenizerMigration"] = json!({"renamed": counts.renamed, "dropped": counts.dropped});
+            }
+            result.to_string()
         } else {
-            format!(
+            let mut result = format!(
                 "model {}\nmessages {} {nspam} {} {nham}\ntokens {tokens}\ncutoffs {} {} {} {}\ntokenizer {TOKENIZER_VERSION}\nmodelDigest {model_digest}\n",
                 slot.name, slot.labels.name(Label::Spam), slot.labels.name(Label::Ham), slot.labels.name(Label::Ham), s.ham_cutoff, slot.labels.name(Label::Spam), s.spam_cutoff
-            )
+            );
+            if let Some(counts) = migration {
+                result.push_str(&format!("tokenizer migration renamed {} dropped {}\n", counts.renamed, counts.dropped));
+            }
+            result
         };
         Ok(answer(face, body).cacheable())
     })
