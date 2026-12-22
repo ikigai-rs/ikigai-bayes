@@ -23,7 +23,7 @@ use ikigai_core::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::classify::{fisher, robinson_with_strength, Class, Settings};
-use crate::tokenize::TOKENIZER_VERSION;
+use crate::tokenize::Version;
 
 /// The most messages one model may hold. Past it, training a NEW message is refused (a move or
 /// a repeat is not new).
@@ -262,6 +262,8 @@ type Counts = (u64, u64);
 pub struct Model {
     name: String,
     labels: Labels,
+    // The tokenizer rules its token sets were made with, kept for the model's lifetime.
+    tokenizer: Version,
     messages: BTreeMap<ContentId, Trained>,
     counts: HashMap<String, Counts>,
     nspam: u64,
@@ -275,6 +277,7 @@ impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.labels == other.labels
+            && self.tokenizer == other.tokenizer
             && self.messages == other.messages
             && self.counts == other.counts
             && self.nspam == other.nspam
@@ -352,13 +355,18 @@ impl Model {
         Self::with_labels(name, Labels::default())
     }
 
-    /// An empty model with declared high-score and low-score labels.
+    /// An empty model with declared high-score and low-score labels, trained with the current
+    /// tokenizer ([`Version::CURRENT`]).
     pub fn with_labels(name: impl Into<String>, labels: Labels) -> Self {
-        let name = name.into();
-        let encoded_len = serialized_len(&Self::file(&name, &labels, [(); 0]));
+        Self::empty(name.into(), labels, Version::CURRENT)
+    }
+
+    fn empty(name: String, labels: Labels, tokenizer: Version) -> Self {
+        let encoded_len = serialized_len(&Self::file(&name, &labels, tokenizer, [(); 0]));
         Self {
             name,
             labels,
+            tokenizer,
             messages: BTreeMap::new(),
             counts: HashMap::new(),
             nspam: 0,
@@ -368,12 +376,17 @@ impl Model {
         }
     }
 
-    fn file<'a, M>(name: &'a str, labels: &Labels, messages: M) -> File<&'a str, M> {
+    fn file<'a, M>(
+        name: &'a str,
+        labels: &Labels,
+        tokenizer: Version,
+        messages: M,
+    ) -> File<&'a str, M> {
         File {
             format: FORMAT,
             version: FORMAT_VERSION,
             model: name,
-            tokenizer: TOKENIZER_VERSION,
+            tokenizer: tokenizer.as_str(),
             labels: labels.clone(),
             messages,
         }
@@ -382,6 +395,13 @@ impl Model {
     /// The model's declared labels.
     pub fn labels(&self) -> &Labels {
         &self.labels
+    }
+
+    /// The tokenizer version the model was trained with, and so the one a message scored by it
+    /// or trained into it is tokenized with
+    /// ([`tokenize_with`](crate::tokenize::tokenize_with)).
+    pub fn tokenizer(&self) -> Version {
+        self.tokenizer
     }
 
     /// A deterministic BLAKE3 digest of the trained state, excluding the model name.
@@ -628,13 +648,13 @@ impl Model {
                 tokens: t.tokens.as_slice(),
             })
             .collect();
-        let file = Self::file(name, &self.labels, messages);
+        let file = Self::file(name, &self.labels, self.tokenizer, messages);
         serde_json::to_vec(&file).expect("a model always serializes")
     }
 
     /// Read a model file, refusing anything this crate would not have written: another format or
-    /// version, another model's name, another tokenizer version, a malformed or repeated digest,
-    /// an unsorted or oversized token set, or a file past any bound.
+    /// version, another model's name, a tokenizer version this build does not implement, a
+    /// malformed or repeated digest, an unsorted or oversized token set, or a file past any bound.
     pub fn from_bytes(name: &str, bytes: &[u8]) -> Result<Model, String> {
         if bytes.len() > MAX_MODEL_BYTES {
             return Err(format!(
@@ -656,21 +676,23 @@ impl Model {
                 file.model
             ));
         }
-        if file.tokenizer != TOKENIZER_VERSION {
+        let Some(tokenizer) = Version::parse(&file.tokenizer) else {
+            let known: Vec<&str> = Version::ALL.iter().map(|v| v.as_str()).collect();
             return Err(format!(
-                "trained with tokenizer version {}, and this build tokenizes with version \
-                 {TOKENIZER_VERSION}: the same text would count under different tokens, so the \
-                 model must be retrained",
-                file.tokenizer
+                "trained with tokenizer version {}, and this build tokenizes only with versions \
+                 {}: the same text would count under different tokens, so the model must be \
+                 retrained",
+                file.tokenizer,
+                known.join(" and ")
             ));
-        }
+        };
         if file.messages.len() > MAX_MESSAGES {
             return Err(format!(
                 "{} messages, past the bound of {MAX_MESSAGES}",
                 file.messages.len()
             ));
         }
-        let mut model = Model::with_labels(name, file.labels);
+        let mut model = Model::empty(name.to_string(), file.labels, tokenizer);
         for m in file.messages {
             let digest = ContentId::parse(&m.digest)
                 .map_err(|e| format!("message digest `{}`: {e}", m.digest))?;
@@ -800,16 +822,48 @@ mod tests {
         assert!(Model::from_bytes("other", good.as_bytes())
             .unwrap_err()
             .contains("model `contact`'s file"));
-        assert!(
-            refused(&good.replace("\"tokenizer\":\"2\"", "\"tokenizer\":\"1\""))
-                .contains("retrained")
-        );
+        for unknown in ["0", "3", ""] {
+            let file = good.replace(
+                "\"tokenizer\":\"2\"",
+                &format!("\"tokenizer\":\"{unknown}\""),
+            );
+            assert!(refused(&file).contains("retrained"), "{unknown:?}");
+            assert!(refused(&file).contains("versions 1 and 2"), "{unknown:?}");
+        }
         assert!(refused(&good.replace("\"version\":1", "\"version\":2")).contains("format"));
         assert!(refused(&good.replace("\"digest\":\"b3:", "\"digest\":\"md5:")).contains("digest"));
         assert!(
             refused(&good.replace("\"messages\"", "\"extra\":1,\"messages\""))
                 .contains("not a model")
         );
+    }
+
+    #[test]
+    fn a_version_1_model_opens_and_keeps_its_tokenizer() {
+        // What every release up to 0.6 wrote: its version is kept, never relabeled, so its bytes
+        // and its digest are exactly what that release wrote and reported.
+        let file = format!(
+            r#"{{"format":"{FORMAT}","version":1,"model":"m","tokenizer":"1","messages":[{{"digest":"{}","label":"spam","tokens":["cheap","pills"]}}]}}"#,
+            d("x")
+        );
+        let mut m = Model::from_bytes("m", file.as_bytes()).unwrap();
+        assert_eq!(m.tokenizer(), Version::V1);
+        assert_eq!(m.to_bytes(), file.as_bytes());
+        m.train(d("y"), Label::Ham, &t("meeting on tuesday"))
+            .unwrap();
+        m.untrain(&d("y"));
+        assert_eq!(m.to_bytes(), file.as_bytes(), "training keeps version 1");
+        // The same messages under another version are another trained state.
+        let mut v2 = Model::new("m");
+        v2.train(
+            d("x"),
+            Label::Spam,
+            &["cheap".into(), "pills".into()].into(),
+        )
+        .unwrap();
+        assert_eq!(v2.tokenizer(), Version::CURRENT);
+        assert_ne!(v2, m);
+        assert_ne!(v2.digest(), m.digest());
     }
 
     #[test]

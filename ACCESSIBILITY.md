@@ -20,11 +20,13 @@ how to report a barrier. It is not a conformance claim. Adapted from the
   Also as JSON and Turtle.
 - **A training outcome** from `:train` and `:untrain`: `added …`, `moved … from … to …`,
   `unchanged …: already …` or what was removed, then the message counts.
-- **Counts** from `:stats` (`model`, `messages`, `tokens`, `cutoffs`, `tokenizer`,
-  `modelDigest`, one per line), and the model names from `urn:bayes:models`, one per line.
-- **Refusals** (`src/endpoints.rs`, `src/lib.rs`): a face, label, `clues=` or `digest=` outside
-  its form, a message past the size bound (`refused, not truncated`), a missing `content`, a
-  message never trained (`NotFound`), a model configuration that does not hold.
+- **Counts** from `:stats` (`model`, `messages`, `tokens`, `cutoffs`, `tokenizer` (the
+  version the model was trained with), `modelDigest`, one per line), and the model names from `urn:bayes:models`, one per line.
+- **Refusals** (`src/endpoints.rs`, `src/lib.rs`, `src/model.rs`): a face, label, `clues=` or
+  `digest=` outside its form, a message past the size bound (`refused, not truncated`), a
+  missing `content`, a message never trained (`NotFound`), a model configuration that does not
+  hold, and a model file trained with a tokenizer version this build does not implement, which
+  names the versions it does (`1 and 2`) and says the model must be retrained.
 - **The state key and migration** (`src/at_rest.rs`): a refusal of a key that holds no
   post-quantum identity, which names the key file and the command that adds one
   (`age-keygen -pq >> <key file>`) and never echoes a key; a refusal of a model still sealed

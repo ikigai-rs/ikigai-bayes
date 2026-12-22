@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::model::{Change, Label, Labels, Score};
 use crate::store::Store;
-use crate::tokenize::{FIELDS, TOKENIZER_VERSION};
+use crate::tokenize::{Version, FIELDS};
 use crate::{
     model_iri, read_cap, too_many, train, train_cap, untrain, Bayes, Message, Slot,
     DEFAULT_CLUES_SHOWN, MAX_MESSAGE_BYTES,
@@ -252,7 +252,10 @@ fn score(slot: Arc<Slot>) -> FnEndpoint {
                     detail: format!("`{text}` is not an integer from 0 to {MAX_CLUES_SHOWN}"),
                 })?,
         };
-        let tokens = message.tokens().map_err(too_many)?;
+        // A model's tokenizer version never changes, so the message is tokenized outside the
+        // lock.
+        let tokenizer = slot.model.lock().expect("model lock").tokenizer();
+        let tokens = message.tokens_with(tokenizer).map_err(too_many)?;
         let digest = message.digest();
         let score = slot
             .model
@@ -261,7 +264,7 @@ fn score(slot: Arc<Slot>) -> FnEndpoint {
             .score(&tokens, &slot.settings);
         hang_from_model(inv, &slot.name);
         let body = match face {
-            JSON => score_json(&slot, &digest, &score, shown),
+            JSON => score_json(&slot, &digest, &score, tokenizer, shown),
             TURTLE => score_turtle(&slot, &digest, &score, shown),
             _ => score_text(&slot, &digest, &score, shown),
         };
@@ -287,7 +290,13 @@ fn score_text(slot: &Slot, digest: &ContentId, score: &Score, shown: usize) -> S
     out
 }
 
-fn score_json(slot: &Slot, digest: &ContentId, score: &Score, shown: usize) -> String {
+fn score_json(
+    slot: &Slot,
+    digest: &ContentId,
+    score: &Score,
+    tokenizer: Version,
+    shown: usize,
+) -> String {
     let clues: Vec<_> = score
         .clues
         .iter()
@@ -303,7 +312,7 @@ fn score_json(slot: &Slot, digest: &ContentId, score: &Score, shown: usize) -> S
         "model": slot.name,
         "modelDigest": score.model_digest.to_string(),
         "score": score.score,
-        "tokenizer": TOKENIZER_VERSION,
+        "tokenizer": tokenizer.as_str(),
     })
     .to_string()
 }
@@ -588,9 +597,15 @@ fn stats(slot: Arc<Slot>) -> FnEndpoint {
     );
     FnEndpoint::new(format!("bayes-{name}-stats"), move |inv| {
         let face = face(inv, &PLAIN_FACES)?;
-        let (nspam, nham, tokens, model_digest) = {
+        let (nspam, nham, tokens, model_digest, tokenizer) = {
             let model = slot.model.lock().expect("model lock");
-            (model.nspam(), model.nham(), model.distinct_tokens(), model.digest())
+            (
+                model.nspam(),
+                model.nham(),
+                model.distinct_tokens(),
+                model.digest(),
+                model.tokenizer(),
+            )
         };
         hang_from_model(inv, &slot.name);
         let s = &slot.settings;
@@ -600,13 +615,13 @@ fn stats(slot: Arc<Slot>) -> FnEndpoint {
                 "messages": named_pair(&slot.labels, nspam, nham),
                 "model": slot.name,
                 "modelDigest": model_digest.to_string(),
-                "tokenizer": TOKENIZER_VERSION,
+                "tokenizer": tokenizer.as_str(),
                 "tokens": tokens,
             })
             .to_string()
         } else {
             format!(
-                "model {}\nmessages {} {nspam} {} {nham}\ntokens {tokens}\ncutoffs {} {} {} {}\ntokenizer {TOKENIZER_VERSION}\nmodelDigest {model_digest}\n",
+                "model {}\nmessages {} {nspam} {} {nham}\ntokens {tokens}\ncutoffs {} {} {} {}\ntokenizer {tokenizer}\nmodelDigest {model_digest}\n",
                 slot.name, slot.labels.name(Label::Spam), slot.labels.name(Label::Ham), slot.labels.name(Label::Ham), s.ham_cutoff, slot.labels.name(Label::Spam), s.spam_cutoff
             )
         };

@@ -525,3 +525,61 @@ fn x25519_backups_are_removed_only_once_their_model_is_sealed_to_the_current_ide
     let bayes = Bayes::open_sealed(s.path(), &pq_only, models()).unwrap();
     assert_eq!(answers(&bayes), expected());
 }
+
+/// Version 2 of the tokenizer changed one rule (a `://` in a bare `www.` URL's path is no longer
+/// its scheme). A model every older release trained keeps version 1's rules, for scoring and for
+/// training, so it never counts a token it was not taught to; a new model takes version 2.
+#[test]
+fn a_model_an_older_release_trained_keeps_tokenizer_version_1() {
+    let moved = "visit www.example.com/https://other.example now";
+    for (tag, _) in TAGS {
+        let s = state_of(tag);
+        let pq = pq_key();
+        let bayes = Bayes::open_sealed_with(
+            s.path(),
+            &upgraded_key(&pq),
+            Migration::Reseal,
+            [ModelConfig::new("contact"), ModelConfig::new("fresh")],
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let k = kernel(&bayes);
+        let stats = |model: &str| text(&k, Verb::Source, &format!("urn:bayes:{model}:stats"), &[]);
+        assert!(stats("contact").contains("\ntokenizer 1\n"), "{tag}");
+        assert!(stats("fresh").contains("\ntokenizer 2\n"), "{tag}");
+
+        for model in ["contact", "fresh"] {
+            train(&k, model, moved, "spam");
+        }
+        let clues = |model: &str| {
+            text(
+                &k,
+                Verb::Source,
+                &format!("urn:bayes:{model}:score"),
+                &[("content", moved), ("clues", "50")],
+            )
+        };
+        let old = clues("contact");
+        assert!(
+            old.contains(" url-scheme:www.example.com/https\n"),
+            "{tag}: {old}"
+        );
+        assert!(old.contains(" url-host:other.example\n"), "{tag}: {old}");
+        let new = clues("fresh");
+        assert!(new.contains(" url-scheme:none\n"), "{tag}: {new}");
+        assert!(new.contains(" url-host:www.example.com\n"), "{tag}: {new}");
+        drop(k);
+        drop(bayes);
+
+        // Reopened: what was written still says version 1.
+        let bayes = Bayes::open_sealed(s.path(), &upgraded_key(&pq), models())
+            .unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let k = kernel(&bayes);
+        let json = text(
+            &k,
+            Verb::Source,
+            "urn:bayes:contact:stats",
+            &[("as", "application/json")],
+        );
+        assert!(json.contains(r#""tokenizer":"1""#), "{tag}: {json}");
+    }
+}

@@ -267,7 +267,7 @@ use ikigai_core::{ContentId, Error};
 use crate::classify::Settings;
 use crate::model::{Change, Label, Labels, Model, MAX_MODEL_BYTES};
 use crate::store::{MemoryStore, Store};
-use crate::tokenize::{tokenize, FIELDS};
+use crate::tokenize::FIELDS;
 
 pub use crate::endpoints::space;
 
@@ -479,14 +479,23 @@ impl Message {
         ContentId::of(&canonical)
     }
 
-    /// The message's token set ([`tokenize::tokenize`]).
+    /// The message's token set under the current tokenizer ([`tokenize::tokenize`]).
     pub fn tokens(&self) -> Result<BTreeSet<String>, tokenize::TooManyTokens> {
+        self.tokens_with(tokenize::Version::CURRENT)
+    }
+
+    /// The message's token set under the rules of `version` ([`tokenize::tokenize_with`]): a
+    /// model's own ([`Model::tokenizer`]) to score or train it.
+    pub fn tokens_with(
+        &self,
+        version: tokenize::Version,
+    ) -> Result<BTreeSet<String>, tokenize::TooManyTokens> {
         let fields: Vec<(&str, &str)> = self
             .fields
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
-        tokenize(&self.content, &fields)
+        tokenize::tokenize_with(version, &self.content, &fields)
     }
 }
 
@@ -671,7 +680,9 @@ pub(crate) fn train(
     message: &Message,
     label: Label,
 ) -> Result<Trained, Error> {
-    let tokens = message.tokens().map_err(too_many)?;
+    // A model's tokenizer version never changes, so the message is tokenized outside the lock.
+    let tokenizer = slot.model.lock().expect("model lock").tokenizer();
+    let tokens = message.tokens_with(tokenizer).map_err(too_many)?;
     let digest = message.digest();
     let mut model = slot.model.lock().expect("model lock");
     let change = model

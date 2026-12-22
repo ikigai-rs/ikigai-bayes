@@ -118,12 +118,18 @@ model by the host. Unit tests check `f(w)`, `Q` and the combining against hand-c
 
 ### The tokenizer (version 2)
 
-A tokenizer change invalidates a model, so the tokenizer is versioned, every model records the
-version it was trained with, and a model trained with another version is refused at open.
-To upgrade a version 1 model, retain the original messages and labels, create a fresh state
-directory, and train each message again with this version. The saved token sets cannot be
-retokenized because they do not contain the original messages. Keep the old state until the
-rebuild is verified. A version 1 file records `"tokenizer":"1"` and is refused at open.
+A tokenizer change would invalidate a model, so the tokenizer is versioned: every model records
+the version it was trained with and keeps scoring and training with that version's rules, and
+`stats` and the score's JSON report it. A new model is trained with version 2. A model trained
+with a version this build does not implement is refused at open.
+
+Version 2 changed one rule: a URL's scheme is `http` or `https` only when the URL begins with
+it, so `www.example.com/https://other.example` is `url-scheme:none` and
+`url-host:www.example.com` (version 1 took everything before the first `://`). A model every
+release up to 0.6 trained records `"tokenizer":"1"`, opens, and stays on version 1: its saved
+token sets cannot be retokenized, because they do not contain the original messages. To move
+it to version 2, keep the original messages and labels, train each again into a new model, and
+keep the old state until the rebuild is verified.
 
 The rules, each pinned by a test (`src/tokenize.rs` documents them in full):
 
@@ -170,7 +176,8 @@ The **state directory is the host's**: no environment variable, no hidden path u
   as they were.
 - **Missing or corrupt is refused by name.** Only a NEW model (not in the registry, no file)
   starts empty. A registered model whose file is gone, a file that does not parse, another model's
-  file, or one trained by another tokenizer version stops the host at open.
+  file, or one trained by a tokenizer version this build does not implement stops the host at
+  open.
 - ⚠ The state holds the token set of every trained message (that is what makes untraining by
   digest exact), so it is as sensitive as a bag of words of those messages. `Bayes::open` makes
   the state directory `0700`; seal it at rest as well (below).
